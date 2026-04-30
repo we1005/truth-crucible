@@ -338,8 +338,21 @@ runs/<run_id>/
 │   ├── con_lead.json         # for --resume
 │   └── ...
 ├── final_report.md           # Final report: verdict + scores + caveats
-└── full_transcript.md        # (optional export) full debate record
+├── full_transcript.md        # (optional export) full debate record
+├── argument_graph.graphml    # (optional export) argument graph for Gephi/yEd
+└── argument_graph.json       # (optional export) same graph as JSON for Web UI/debug
 ```
+
+### Export the argument graph
+
+```bash
+python scripts/export_argument_graph.py <run_id>
+```
+
+Outputs `argument_graph.graphml` + `argument_graph.json`:
+- Nodes = `claim` + `conflict`
+- Edges = `attacks` (claim→claim, from rebuttal chain) + `participates_in` (claim→conflict)
+- Claim nodes carry `weighted_total` and the six dimension scores (median across judges); colour/size by score in yEd
 
 ### What a single claim looks like in SQLite
 
@@ -499,7 +512,8 @@ truth-crucible/
 │   └── report.py                ← Markdown report generation
 │
 ├── scripts/
-│   └── export_full_transcript.py ← export full debate from SQLite
+│   ├── export_full_transcript.py ← export full debate from SQLite
+│   └── export_argument_graph.py  ← export argument graph (GraphML + JSON)
 │
 └── runs/                        ← one directory per run (gitignored)
     └── <timestamp>-<hash>/

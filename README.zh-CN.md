@@ -337,8 +337,21 @@ runs/<run_id>/
 │   ├── con_lead.json         # 用于 --resume
 │   └── ...
 ├── final_report.md           # 最终报告：verdict + 评分 + 局限性声明
-└── full_transcript.md        # （可选导出）完整辩论纪要
+├── full_transcript.md        # （可选导出）完整辩论纪要
+├── argument_graph.graphml    # （可选导出）论据攻防图谱（Gephi/yEd）
+└── argument_graph.json       # （可选导出）同上 JSON 版（Web UI/调试）
 ```
+
+### 导出论据攻防图谱
+
+```bash
+python scripts/export_argument_graph.py <run_id>
+```
+
+输出 `argument_graph.graphml` + `argument_graph.json`：
+- 节点 = `claim` + `conflict` 两类
+- 边 = `attacks`（claim→claim，来自论据回应链）+ `participates_in`（claim→conflict）
+- claim 节点附 `weighted_total` 与六维分数（多 judge 取中位数），可用 yEd 按分数着色/调节大小
 
 ### 一条论据在 SQLite 中的样子
 
@@ -497,7 +510,8 @@ truth-crucible/
 │   └── report.py                ← Markdown 报告生成
 │
 ├── scripts/
-│   └── export_full_transcript.py ← 从 SQLite 导出完整辩论纪要
+│   ├── export_full_transcript.py ← 从 SQLite 导出完整辩论纪要
+│   └── export_argument_graph.py  ← 导出论据攻防图谱（GraphML + JSON）
 │
 └── runs/                        ← 每次 run 一个目录（gitignore）
     └── <timestamp>-<hash>/
