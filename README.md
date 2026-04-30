@@ -1,70 +1,73 @@
 <div align="center">
 
-# Truth Crucible · 真相熔炉
+# Truth Crucible
 
-**基于本地语料库 + 多智能体对抗辩论 + 引用强校验的争议性议题深度推理引擎**
+[![English](https://img.shields.io/badge/lang-English-blue?style=for-the-badge)](./README.md) [![中文](https://img.shields.io/badge/lang-中文-red?style=for-the-badge)](./README.zh-CN.md)
+
+**An adversarial multi-agent debate engine for contested questions, grounded in your own corpus with hard citation verification.**
 
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Claude Agent SDK](https://img.shields.io/badge/Claude%20Agent%20SDK-0.97+-D97757)](https://github.com/anthropics/claude-agent-sdk-python)
 [![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Status](https://img.shields.io/badge/status-Phase%201%20MVP-green)]()
+[![License](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
 
-> **不是问 LLM "你认为 X 对吗"——而是逼两个 LLM 用你的语料库，把这个问题打到地上。**
+> **Don't ask an LLM "is X right?". Make two LLMs argue it out — using your corpus — and watch which side survives.**
 
 </div>
 
 ---
 
-## 一、Why · 设计哲学
+## 1. Why · The Core Idea
 
-### 一句话
+### One sentence
 
-把一个有争议的社会/哲学议题，丢进一个**多 agent 对抗辩论场**，让正反双方各自从你预先分类的语料库里**带着引用**打架，由独立裁判**匿名盲审**打分，最后输出 `verdict_class + 多维分数 + 完整审计轨迹`。
+Throw a contested social/philosophical question into a **multi-agent adversarial arena**. Make Pro and Con each pull citations from your pre-classified corpus, have an independent judge **blind-score** anonymized arguments, and emit `verdict_class + multi-dimensional scores + a complete audit trail`.
 
-### 它解决的本质问题
+### The problem with naive prompting
 
-LLM 直接回答争议性问题会犯三种错：
+When you ask an LLM directly about contested issues, three failure modes emerge:
 
-| 朴素问法 | 失败模式 |
-|---------|---------|
-| "X 议题哪方对？" | 沿用训练数据里的多数派立场，把价值争议伪装成事实结论 |
-| "正反方各 5 条理由" | 对称罗列，看似中立，实则不区分论据强弱 |
-| "你来辩论，给我结论" | 同一模型自我对话，过早收敛到中位数答案（DoT 问题） |
+| Naive prompt | Failure mode |
+|---|---|
+| "Which side is right on X?" | Returns the majority position from training data, dressing value disputes as factual conclusions |
+| "Give 5 reasons for each side" | Symmetric enumeration looks balanced but does not differentiate argument strength |
+| "You debate yourself, then conclude" | Same model arguing with itself converges to the median answer (the Degeneration-of-Thought problem) |
 
-Truth Crucible 的应对：
+What Truth Crucible does instead:
 
 ```
-▎ Cite-or-lose       每条论据必须附 {file, lines, excerpt}，grep 校验失败立刻丢弃
-▎ 匿名盲审            judge 看到的是 Side_A / Side_B 不知谁是 PRO/CON
-▎ 三档 verdict        RESOLVED / CONTESTED_BUT_LEANING / UNRESOLVED 拒绝伪二元
-▎ 多维度评分          factuality / validity / evidence / responsiveness / novelty / robustness
-▎ 主动声明 vulnerability  agent 必须自陈本论据弱点；诚实加分（robustness 维度）
+▎ Cite-or-lose         Every claim must carry {file, lines, excerpt}; grep failure → dropped
+▎ Anonymous blind judging  Judge sees Side_A / Side_B, never knows which is PRO or CON
+▎ Three-tier verdict   RESOLVED / CONTESTED_BUT_LEANING / UNRESOLVED — refuses fake binaries
+▎ Multi-dimensional scoring   factuality / validity / evidence / responsiveness / novelty / robustness
+▎ Self-declared vulnerability   Each claim must state its own weakness; honesty rewarded
 ```
 
-### 它**不**做的事情
+### What it explicitly does **not** do
 
-- **不**给最终的"真理"——给的是某个评分框架下的相对得分
-- **不**消除偏见——但把它**结构化、可追溯、可审计**
-- **不**靠强化学习训练——纯 prompt + 协议 + 工具
-- **不**是单纯多轮对话——是带状态机、引用校验、缓存恢复的工业流水线
+- **Not** a truth oracle — it gives relative scores within a stated framework
+- **Not** a bias eliminator — but it makes bias **structured, traceable, auditable**
+- **Not** RL-trained — pure prompts + protocols + tools
+- **Not** a chat-loop wrapper — it's an industrial pipeline with state machines, citation verification, and crash recovery
 
 ---
 
-## 二、How · 系统架构
+## 2. How · Architecture
 
-### 主流程：状态机驱动的五阶段流水线
+### Main flow: a five-stage state machine
 
 ```mermaid
 flowchart LR
-    INIT([INIT<br/>加载语料库]) --> PROPOSE
-    PROPOSE([PROPOSE<br/>双方各立 N 条论据]) --> CONFLICT
-    CONFLICT([CONFLICT<br/>裁判抽冲突点]) --> DEBATE
-    DEBATE([DEBATE × K 轮<br/>交替推进/反驳]) --> SCORING
-    SCORING([SCORING<br/>匿名盲审多维打分]) --> REPORT
-    REPORT([REPORT<br/>verdict + 评分 + 局限性])
+    INIT([INIT<br/>load corpus]) --> PROPOSE
+    PROPOSE([PROPOSE<br/>each side files N claims]) --> CONFLICT
+    CONFLICT([CONFLICT<br/>judge extracts conflict points]) --> DEBATE
+    DEBATE([DEBATE × K rounds<br/>alternating push / rebuttal]) --> SCORING
+    SCORING([SCORING<br/>blind multi-dim scoring]) --> REPORT
+    REPORT([REPORT<br/>verdict + scores + caveats])
 
-    DEBATE -.收敛检测.-> SCORING
-    DEBATE -.预算熔断.-> SCORING
+    DEBATE -.convergence check.-> SCORING
+    DEBATE -.budget circuit-breaker.-> SCORING
 
     style PROPOSE fill:#e3f2fd
     style CONFLICT fill:#fff3e0
@@ -73,12 +76,12 @@ flowchart LR
     style REPORT fill:#fce4ec
 ```
 
-### 角色与工具
+### Roles and tools
 
 ```mermaid
 flowchart TB
     subgraph orch["Orchestrator"]
-        SM["状态机 / 持久化 / 熔断"]
+        SM["state machine / persistence / circuit-breakers"]
     end
 
     subgraph pro["PRO Side"]
@@ -96,14 +99,14 @@ flowchart TB
 
     subgraph tools["Tools (in-process MCP)"]
         T1["list_corpus"]
-        T2["search_corpus<br/>(简繁双向)"]
+        T2["search_corpus<br/>(zh-Hans/Hant aware)"]
         T3["read_excerpt"]
         T4["submit_claims/conflicts/scores"]
-        T5["WebSearch/WebFetch (可选)"]
+        T5["WebSearch/WebFetch (optional)"]
     end
 
     subgraph storage["Storage"]
-        E[("events.jsonl<br/>事件流")]
+        E[("events.jsonl<br/>event stream")]
         D[("claims.db<br/>SQLite")]
         M["round_K.md<br/>final_report.md"]
         C["cache/*.json<br/>(resume)"]
@@ -146,7 +149,7 @@ flowchart TB
     SM --> C
 ```
 
-### 数据流：一条论据从产出到评分
+### Data flow: a single claim from production to scoring
 
 ```mermaid
 sequenceDiagram
@@ -157,124 +160,124 @@ sequenceDiagram
     participant J as Judge
 
     A->>T: search_corpus("background checks")
-    T-->>A: hits + 行号
+    T-->>A: hits + line numbers
     A->>T: read_excerpt(file, 12, 35)
-    T-->>A: 原文文本
+    T-->>A: raw text
     A->>T: submit_claims({claim, evidence, logic_chain})
-    T->>V: 校验每条 evidence
-    V->>V: grep excerpt in (file:line_start..line_end)
+    T->>V: verify each evidence
+    V->>V: grep(excerpt) within file:line_start..line_end
     V-->>DB: claim + evidence(verified=T/F)
-    Note over DB: 全部论据完成
-    DB->>J: 匿名化（PRO/CON → A/B）
-    J->>J: 6 维度盲审打分
+    Note over DB: all claims complete
+    DB->>J: anonymize (PRO/CON → A/B)
+    J->>J: 6-dimension blind scoring
     J-->>DB: scores
-    DB->>DB: 中位数聚合 + verdict 分类
+    DB->>DB: median aggregation + verdict classification
 ```
 
 ---
 
-## 三、What · 关键机制详解
+## 3. What · Key Mechanisms
 
 <table>
 <tr>
-<th width="25%">机制</th>
-<th width="35%">为什么需要</th>
-<th width="40%">怎么实现</th>
+<th width="25%">Mechanism</th>
+<th width="35%">Why it's needed</th>
+<th width="40%">How it's done</th>
 </tr>
 <tr>
 <td><b>Cite-or-lose</b></td>
-<td>LLM 会编造看似合理的引用</td>
-<td>每条 evidence 必须 <code>{file, line_start, line_end, excerpt}</code>，归一化后做 grep 锚点匹配；失败标 <code>verified=False</code> + 失败原因</td>
+<td>LLMs invent plausible-looking citations</td>
+<td>Each evidence must carry <code>{file, line_start, line_end, excerpt}</code>; normalized grep matching against the actual file. Fail → <code>verified=False</code> + failure reason recorded</td>
 </tr>
 <tr>
-<td><b>简繁双向匹配</b></td>
-<td>中文语料常简繁混杂</td>
-<td><code>zhconv</code> 在 search 时自动展开变体（"管控" ↔ "管控"），verify 时归一化为简体后比对</td>
+<td><b>Bidirectional zh-Hans/Hant matching</b></td>
+<td>Chinese corpora often mix simplified and traditional</td>
+<td><code>zhconv</code> auto-expands queries (e.g. "管控" / "管控"), normalizes to simplified during verification</td>
 </tr>
 <tr>
-<td><b>匿名盲审</b></td>
-<td>位置偏见 / 标签偏见 / 风格偏见</td>
-<td>SCORING 阶段把 PRO/CON 随机映射为 Side_A/Side_B，judge 看到的是去标签后的论据</td>
+<td><b>Anonymous blind scoring</b></td>
+<td>Position bias / label bias / style bias</td>
+<td>SCORING phase randomly maps PRO/CON → Side_A/Side_B; judge sees only the de-labeled claims</td>
 </tr>
 <tr>
-<td><b>三档 verdict</b></td>
-<td>避免把 0.02 分差读成"真理"</td>
-<td>按均分差距阈值分类：<code>RESOLVED</code>(≥1.5) / <code>CONTESTED_BUT_LEANING</code>(0.5–1.5) / <code>UNRESOLVED</code>(&lt;0.5)</td>
+<td><b>Three-tier verdict</b></td>
+<td>Refuses to read a 0.02 gap as "truth"</td>
+<td>Verdict classified by mean-score gap: <code>RESOLVED</code> (≥1.5), <code>CONTESTED_BUT_LEANING</code> (0.5–1.5), <code>UNRESOLVED</code> (&lt;0.5)</td>
 </tr>
 <tr>
-<td><b>主动声明 vulnerability</b></td>
-<td>agent 倾向于隐藏弱点装强势</td>
-<td>每条 claim 必须填 <code>vulnerability</code>，judge 在 <code>robustness</code> 维度按"主动声明真实弱点"打分；诚实加分</td>
+<td><b>Self-declared vulnerability</b></td>
+<td>Agents tend to hide weakness, posture as strong</td>
+<td>Each claim must populate <code>vulnerability</code>. Judge scores the <code>robustness</code> dimension by "did the agent flag a real weakness honestly?" Honesty raises the score</td>
 </tr>
 <tr>
-<td><b>turn 预算 + 熔断</b></td>
-<td>SDK 抛 max_turns 异常吞内容</td>
-<td>异常路径仍保留 <code>capture.value</code>；prompt 强制告知"第 50 turn 之前必须 submit"</td>
+<td><b>Turn budget + circuit breaker</b></td>
+<td>SDK throws max_turns exceptions that swallow content</td>
+<td>Even on exception, <code>capture.value</code> is preserved; prompts hard-instruct "must call submit before turn 50"</td>
 </tr>
 <tr>
 <td><b>Resume cache</b></td>
-<td>2 小时辩论中途崩溃损失大</td>
-<td>每个 agent submit 后立即 dump <code>cache/&lt;actor&gt;.json</code>；<code>--resume &lt;run_id&gt;</code> 自动跳过已完成阶段</td>
+<td>A 2-hour debate crashing mid-way is expensive</td>
+<td>Each agent's submit payload is dumped to <code>cache/&lt;actor&gt;.json</code> immediately; <code>--resume &lt;run_id&gt;</code> skips completed stages</td>
 </tr>
 <tr>
-<td><b>立场标签反转</b></td>
-<td>同一语料库在不同议题中可能是不同方的弹药</td>
-<td>prompt 显式提醒 agent："先看议题方向，再决定从哪类语料库取材"</td>
+<td><b>Position-label inversion</b></td>
+<td>The same source serves different sides depending on the question</td>
+<td>The prompt explicitly tells agents: "look at the question first, then choose which classification folder to mine"</td>
 </tr>
 <tr>
-<td><b>WebSearch（可选）</b></td>
-<td>本地语料库不够时补充事实</td>
-<td><code>protocol.enable_web_for_lead</code> 开关；<code>source_class=WEB</code> 时跳过 grep，URL 作为 file_id</td>
+<td><b>WebSearch (optional)</b></td>
+<td>Local corpus may be insufficient</td>
+<td><code>protocol.enable_web_for_lead</code> toggle; <code>source_class=WEB</code> bypasses local grep, with the URL acting as <code>file_id</code></td>
 </tr>
 </table>
 
 ---
 
-## 四、技术栈
+## 4. Tech Stack
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  应用层      orchestrator.py + report.py                  │
+│  Application    orchestrator.py + report.py               │
 ├──────────────────────────────────────────────────────────┤
-│  agent 层    Claude Agent SDK (Python)                    │
-│              ├── ClaudeAgentOptions                       │
-│              ├── @tool / create_sdk_mcp_server (in-proc)  │
-│              └── 用 Claude Code 登录态，无需 API key       │
+│  Agent layer    Claude Agent SDK (Python)                 │
+│                 ├── ClaudeAgentOptions                    │
+│                 ├── @tool / create_sdk_mcp_server (in-proc)│
+│                 └── Uses your Claude Code login — no API key│
 ├──────────────────────────────────────────────────────────┤
-│  存储层      JSONL events  +  SQLite claims.db  +  MD     │
+│  Storage        JSONL events  +  SQLite claims.db  +  MD  │
 ├──────────────────────────────────────────────────────────┤
-│  校验层      verify.py: 简繁规范化 + grep 锚点匹配         │
+│  Verification   verify.py: zh normalization + grep anchor │
 ├──────────────────────────────────────────────────────────┤
-│  数据层      Pydantic models + zhconv 简繁转换            │
+│  Data           Pydantic models + zhconv                  │
 └──────────────────────────────────────────────────────────┘
 ```
 
-### 核心依赖
+### Core dependencies
 
-| 包 | 版本 | 用途 |
-|----|------|------|
-| `claude-agent-sdk` | ≥ 0.97 | Agent runtime（替代 anthropic SDK，走 Claude Code 订阅） |
-| `pydantic` | ≥ 2.5 | 数据模型与校验 |
-| `pyyaml` | ≥ 6.0 | 议题与配置 |
-| `python-dotenv` | ≥ 1.0 | （历史遗留，不再必需） |
-| `zhconv` | ≥ 1.4 | 简繁双向匹配（关键） |
+| Package | Version | Purpose |
+|---|---|---|
+| `claude-agent-sdk` | ≥ 0.97 | Agent runtime (uses your Claude Code subscription, no API key needed) |
+| `pydantic` | ≥ 2.5 | Data models + validation |
+| `pyyaml` | ≥ 6.0 | Topic + config files |
+| `python-dotenv` | ≥ 1.0 | (legacy, no longer required) |
+| `zhconv` | ≥ 1.4 | Chinese simplified/traditional bidirectional matching |
 
-### 模型分工（默认配置）
+### Model assignments (default)
 
-| 角色 | 模型 | 理由 |
-|------|------|------|
-| Pro/Con Lead | `sonnet` | 检索+论证密集，性价比 |
-| Judge (Conflict + Score) | `opus` | 评判质量优先 |
-| Researcher (Phase 2) | `sonnet` 或 `haiku` | 文档分片检索可降级 |
+| Role | Model | Rationale |
+|---|---|---|
+| Pro/Con Lead | `sonnet` | Heavy retrieval + argumentation; price/quality balance |
+| Judge (Conflict + Score) | `opus` | Adjudication quality is paramount |
+| Researcher (Phase 2) | `sonnet` or `haiku` | Document-sharded retrieval can be downgraded |
 
 ---
 
-## 五、安装与运行
+## 5. Install & Run
 
-### 前置条件
+### Prerequisites
 
 ```bash
-# 1. 安装并登录 Claude Code（订阅账号）
+# 1. Install and log into Claude Code (subscription account)
 npm i -g @anthropic-ai/claude-code
 claude login
 
@@ -282,7 +285,7 @@ claude login
 python3 --version
 ```
 
-### 安装
+### Install
 
 ```bash
 git clone https://github.com/we1005/truth-crucible.git
@@ -290,65 +293,66 @@ cd truth-crucible
 pip install -r requirements.txt
 ```
 
-### 运行（开箱即跑的 demo 议题）
+### Run the bundled demo topic
 
 ```bash
-# 默认议题：美国是否应该禁枪？（启用 WebSearch + 自带种子语料库）
+# Default topic: "Should the United States enact strict gun control?"
+# (uses bundled seed corpus + WebSearch supplement)
 python main.py
 
-# 限制轮数（开发/调试）
+# Limit rounds (development / debugging)
 python main.py --rounds 1
 
-# 仅校验语料库与 CLI，不发起对话
+# Validate corpus + CLI only, no API calls
 python main.py --dry-run
 
-# 续跑某次崩溃的 run（cache 命中部分自动跳过）
+# Resume a crashed run (cached stages auto-skipped)
 python main.py --resume 20260430-120000-abc123
 ```
 
-### 一次实跑成本参考
+### Cost reference
 
-| 配置 | 耗时 | 总 token | 成本（订阅扣额度） |
-|------|------|----------|--------------------|
-| Demo 1 轮 / 3 论据/方 | ~10 min | ~80 K | ~$1–3 |
-| 完整 4 轮 / 5 论据/方 / web 启用 | ~120 min | ~400 K | ~$15 |
+| Configuration | Wall time | Total tokens | Cost (debits subscription credit) |
+|---|---|---|---|
+| Demo: 1 round / 3 claims per side | ~10 min | ~80 K | ~$1–3 |
+| Full: 4 rounds / 5 claims per side / web enabled | ~120 min | ~400 K | ~$15 |
 
 ---
 
-## 六、输出物（每次 run）
+## 6. Outputs (per run)
 
 ```
 runs/<run_id>/
-├── events.jsonl              # 事件流（append-only，可重放可审计）
-├── claims.db                 # SQLite：claims / evidence / conflicts / scores
-├── conflicts.md              # 冲突点矩阵（人读）
+├── events.jsonl              # Append-only event stream (replayable, auditable)
+├── claims.db                 # SQLite: claims / evidence / conflicts / scores
+├── conflicts.md              # Conflict matrix (human-readable)
 ├── rounds/
-│   └── round_<k>.md          # 每轮记录
+│   └── round_<k>.md          # Per-round transcript
 ├── cache/
-│   ├── pro_lead.json         # 各 agent submit 的原始 payload
-│   ├── con_lead.json         # 用于 --resume
+│   ├── pro_lead.json         # Each agent's raw submit payload
+│   ├── con_lead.json         # for --resume
 │   └── ...
-├── final_report.md           # 最终报告：verdict + 评分 + 局限性声明
-└── full_transcript.md        # （可选导出）完整辩论纪要
+├── final_report.md           # Final report: verdict + scores + caveats
+└── full_transcript.md        # (optional export) full debate record
 ```
 
-### 一条论据在 SQLite 中的样子
+### What a single claim looks like in SQLite
 
 ```sql
--- claims 表
+-- claims table
 INSERT INTO claims (id, side, round, text, vulnerability, confidence, data) VALUES
   ('C-PRO-R0-01', 'PRO', 0,
    'Universal background checks have moderate evidence of suicide-rate reduction...',
-   '依赖于研究方法学，效应量在不同 meta-analysis 间差异较大...',
+   'Effect size varies considerably across meta-analyses depending on methodology...',
    0.75,
    '{"logic_chain": [...], "targets": [], ...}');
 
--- evidence 表（必须通过 grep 校验）
+-- evidence table (must pass grep verification)
 INSERT INTO evidence (claim_id, ord, file_id, line_start, line_end, excerpt, verified) VALUES
   ('C-PRO-R0-01', 0, 'PRO/seed_public_health.md', 32, 38,
-   'RAND Corporation 2018 年综述发现...', 1);  -- ✅ verified
+   'A 2018 RAND Corporation review found ...', 1);  -- ✅ verified
 
--- scores 表
+-- scores table
 INSERT INTO scores (claim_id, judge_id, weighted_total, data) VALUES
   ('C-PRO-R0-01', 'judge_score', 3.85,
    '{"factuality": {"value": 4.0, "comment": "..."}, ...}');
@@ -356,26 +360,26 @@ INSERT INTO scores (claim_id, judge_id, weighted_total, data) VALUES
 
 ---
 
-## 七、自带 Demo 议题
+## 7. The Bundled Demo Topic
 
-公开仓库自带一个**完整可跑的 demo**：
+This public repo ships with a **complete, runnable demo**:
 
-> **美国是否应该实行严格的枪支管控？**
+> **Should the United States enact strict gun control?**
 
-包括：
-- `config/topic.yaml` — 议题定义（PRO 主张 / CON 主张 / 背景）
-- `examples/sample_corpus/PRO/seed_public_health.md` — 公共卫生与比较国际证据
-- `examples/sample_corpus/CON/seed_constitutional.md` — 第二修正案与持枪权
-- `examples/sample_corpus/CRITICAL_OF_BOTH/seed_pragmatic_critique.md` — 对双方话语策略的批判
-- 启用 WebSearch 自动补充 CDC / FBI / Heller 案等公开来源
+It includes:
+- `config/topic.yaml` — Topic definition (PRO position / CON position / context)
+- `examples/sample_corpus/PRO/seed_public_health.md` — Public health and comparative international evidence
+- `examples/sample_corpus/CON/seed_constitutional.md` — Second Amendment and the right to bear arms
+- `examples/sample_corpus/CRITICAL_OF_BOTH/seed_pragmatic_critique.md` — A pragmatist critique of both sides' rhetorical strategies
+- WebSearch enabled to auto-supplement with public sources (CDC, FBI, *Heller* opinion, etc.)
 
-> **真相熔炉的特色**不在于"判谁赢"，而在于把双方最强的 N 条论据 + 它们各自的 evidence 链 + 6 维度的相对优劣，**结构化地暴露给读者自己去权衡**。当系统说 UNRESOLVED 时，它在告诉你：在这个语料库 + 这个评分框架下，这真的是个未决议题，请别让任何一方的话术骗你。
+> **The point of Truth Crucible** is not "decide who wins". It is to surface — structurally — both sides' strongest N claims, each chain of evidence, and the relative quality across 6 dimensions, so a reader can weigh them. When the system says UNRESOLVED, it is telling you: under this corpus and this scoring framework, this is genuinely undecided. Don't let either side's rhetoric trick you.
 
 ---
 
-## 八、用你自己的议题与语料库
+## 8. Use your own topic and corpus
 
-把你想辩论的议题做成新的 yaml：
+Define a new topic YAML:
 
 ```yaml
 # config/my_topic.yaml
@@ -394,100 +398,101 @@ corpus:
   analysis_suffix: "_analysis.md"
 ```
 
-并运行：
+Run it:
 
 ```bash
 python main.py --topic config/my_topic.yaml
 ```
 
-### 立场标签的反转性
+### On position-label inversion
 
-同一语料库在不同议题中扮演的角色完全不同。例如一本支持某项运动的书，在 "运动是否成功" 议题里是正方弹药，但在 "运动是否被外部影响" 议题里可能成为反方弹药。**Truth Crucible 通过 prompt 显式告知 agent 这一点，而非硬编码语料-立场对应关系**。
-
----
-
-## 九、设计原则（非协商）
-
-1. **不解决学术争议** — 给的是评分，不是真理
-2. **不替用户思考** — 报告里强制包含「局限性声明」
-3. **不静默失败** — 异常都会进 `events.jsonl`；`agent_error` / `no_submit` / `verify_failure_reason` 全有结构化记录
-4. **不锁死供应商** — agent 层薄薄一层抽象（`run_agent()`），未来要切 OpenAI/Gemini 只改 200 行
-5. **不做花架子** — 没用 LangChain / CrewAI / AutoGen 等抽象层；自己写薄薄的协议层，全部代码 ~2000 行可全读
+The same source plays a different role in different questions. A book supporting movement X is PRO ammunition for "was movement X successful?", but might be CON ammunition for "was movement X externally influenced?". **Truth Crucible tells the agent this in the prompt rather than hard-coding any source-to-side mapping** — preserving flexibility across topics.
 
 ---
 
-## 十、Phase 路线
+## 9. Design Principles (non-negotiable)
+
+1. **Doesn't settle academic disputes** — emits scores, not truth
+2. **Doesn't think for the user** — the report mandates a "limitations" section
+3. **No silent failures** — exceptions all land in `events.jsonl`; `agent_error` / `no_submit` / `verify_failure_reason` are first-class structured records
+4. **Not vendor-locked** — the agent layer is a thin abstraction (`run_agent()`); switching to OpenAI/Gemini is a ~200-line change
+5. **No frameworks-over-substance** — no LangChain / CrewAI / AutoGen; we wrote the protocol layer ourselves, ~2000 readable lines total
+
+---
+
+## 10. Roadmap
 
 <details>
-<summary><b>Phase 1（当前）— MVP 单 judge 单 lead</b></summary>
+<summary><b>Phase 1 (current) — MVP: single judge, single lead per side</b></summary>
 
 - ✅ Pro/Con Lead × 1 + Judge × 1
-- ✅ 状态机 + cite-or-lose + 简繁双向 + resume cache
-- ✅ 三档 verdict + 6 维评分
-- ✅ 异常路径保留 capture（max_turns 抛异常仍能挽救）
-- ⚠️ 单 judge 有位置/风格偏见
-- ⚠️ 无 steelman 协议（agent 可能不正面回应对方）
+- ✅ State machine + cite-or-lose + zh bidirectional + resume cache
+- ✅ Three-tier verdict + 6-dim scoring
+- ✅ Exception-path capture preservation (max_turns errors no longer lose work)
+- ⚠️ Single judge has position / style bias risk
+- ⚠️ No steelman protocol enforcement (agents may evade direct rebuttal)
 </details>
 
 <details>
-<summary><b>Phase 2（下一步）— 多裁判 + 子 agent 集群</b></summary>
+<summary><b>Phase 2 (next) — Multi-judge + sub-agent clusters</b></summary>
 
-- 每方加 2 个 Researcher subagent（按文档分片）
-- 3 个 Judge 独立打分 → 中位数聚合
-- Meta-Judge 审 judge 一致性 / 偏见
-- 强制 steelman 协议：每轮先以最强方式复述对方观点
-- 谄媚检测 + 位置交换重做
+- 2 Researcher sub-agents per side (sharded by document)
+- 3 independent Judges → median aggregation
+- Meta-Judge auditing inter-judge consistency / bias
+- Mandatory steelman protocol: each round must first restate the opponent's argument at maximum strength
+- Sycophancy detection + position-swap re-runs
 </details>
 
 <details>
-<summary><b>Phase 3（研究版）— 跨模型与 Web UI</b></summary>
+<summary><b>Phase 3 (research) — Cross-model + Web UI</b></summary>
 
-- 跨模型 cross-check（Gemini / GPT-4 judge）打破共享偏见
-- 议题中性化预处理 agent（防止议题措辞预设答案）
-- Web UI dashboard 替代 tmux
-- 论据攻防关系图谱可视化（GraphML）
+- Cross-model judge cross-check (Gemini / GPT-4) to break shared training biases
+- Topic-neutralization preprocessor (prevent the question's wording from presupposing the answer)
+- Web UI dashboard replacing the tmux-based monitor
+- Argument attack-graph visualization (GraphML export)
 </details>
 
 ---
 
-## 十一、目录结构
+## 11. Repo Layout
 
 ```
 truth-crucible/
-├── README.md                    ← 你正在看
-├── pyproject.toml               ← 包元信息
-├── requirements.txt             ← 5 个依赖
-├── main.py                      ← CLI 入口
+├── README.md                    ← English (you are here)
+├── README.zh-CN.md              ← 中文版
+├── pyproject.toml               ← package metadata
+├── requirements.txt             ← 5 dependencies
+├── main.py                      ← CLI entrypoint
 │
 ├── config/
-│   └── topic.yaml               ← 默认 demo 议题（美国禁枪）
+│   └── topic.yaml               ← default demo topic (US gun control)
 │
 ├── examples/
-│   └── sample_corpus/           ← demo 议题的种子语料库
+│   └── sample_corpus/           ← seed corpus for the demo topic
 │       ├── PRO/
 │       ├── CON/
 │       └── CRITICAL_OF_BOTH/
 │
 ├── prompts/
-│   ├── pro_lead.md              ← 正方系统提示
-│   ├── con_lead.md              ← 反方系统提示
-│   ├── judge_conflict.md        ← 裁判：抽冲突点
-│   └── judge_score.md           ← 裁判：盲审打分
+│   ├── pro_lead.md              ← Pro side system prompt
+│   ├── con_lead.md              ← Con side system prompt
+│   ├── judge_conflict.md        ← Judge: extract conflict points
+│   └── judge_score.md           ← Judge: blind multi-dim scoring
 │
 ├── src/
-│   ├── models.py                ← Pydantic：Claim/Evidence/Score/Verdict
-│   ├── config.py                ← YAML 加载
-│   ├── corpus.py                ← 索引 + 简繁双向 search
-│   ├── storage.py               ← JSONL + SQLite 持久化
-│   ├── verify.py                ← cite-or-lose grep 校验
-│   ├── agents.py                ← Claude Agent SDK 集成 + MCP tools
-│   ├── orchestrator.py          ← 状态机主循环
-│   └── report.py                ← Markdown 报告生成
+│   ├── models.py                ← Pydantic: Claim/Evidence/Score/Verdict
+│   ├── config.py                ← YAML loader
+│   ├── corpus.py                ← Index + zh-aware search
+│   ├── storage.py               ← JSONL + SQLite persistence
+│   ├── verify.py                ← cite-or-lose grep verification
+│   ├── agents.py                ← Claude Agent SDK glue + MCP tools
+│   ├── orchestrator.py          ← state machine main loop
+│   └── report.py                ← Markdown report generation
 │
 ├── scripts/
-│   └── export_full_transcript.py ← 从 SQLite 导出完整辩论纪要
+│   └── export_full_transcript.py ← export full debate from SQLite
 │
-└── runs/                        ← 每次 run 一个目录（gitignore）
+└── runs/                        ← one directory per run (gitignored)
     └── <timestamp>-<hash>/
         ├── events.jsonl
         ├── claims.db
@@ -495,27 +500,27 @@ truth-crucible/
         ├── rounds/
         ├── conflicts.md
         ├── final_report.md
-        └── full_transcript.md   （脚本生成）
+        └── full_transcript.md   (script-generated)
 ```
 
 ---
 
-## 十二、致谢与参考
+## 12. References
 
-本项目设计参考了：
+This project draws from:
 
 - [Du et al., ICML 2024 — Improving Factuality and Reasoning through Multiagent Debate](https://arxiv.org/abs/2305.14325)
-- [Liang et al., 2023 — Encouraging Divergent Thinking through MAD（DoT 问题）](https://arxiv.org/abs/2305.19118)
+- [Liang et al., 2023 — Encouraging Divergent Thinking through MAD (the DoT problem)](https://arxiv.org/abs/2305.19118)
 - [Irving & Christiano, 2018 — AI Safety via Debate](https://arxiv.org/abs/1805.00899)
 - [Anthropic — Building Agents with the Claude Agent SDK](https://www.anthropic.com/engineering/building-agents-with-the-claude-agent-sdk)
-- [PROClaim — Courtroom-Style Multi-Agent Debate](https://arxiv.org/html/2603.28488v1) — 法庭式角色拆分启发
-- [Geoffrey Huntley — Ralph technique](https://github.com/frankbria/ralph-claude-code) — 单 agent 长循环编排（本项目借鉴熔断 / 退出检测）
+- [PROClaim — Courtroom-Style Multi-Agent Debate](https://arxiv.org/html/2603.28488v1) — courtroom role decomposition inspiration
+- [Geoffrey Huntley — Ralph technique](https://github.com/frankbria/ralph-claude-code) — single-agent long loop orchestration (we borrowed the circuit-breaker / exit-detection ideas)
 
 ---
 
-## 十三、License
+## 13. License
 
-MIT License — 详见 LICENSE 文件。
+MIT — see [LICENSE](./LICENSE).
 
 ---
 
@@ -523,6 +528,6 @@ MIT License — 详见 LICENSE 文件。
 
 **Truth Crucible v0.1 · Phase 1 MVP**
 
-*把争议性议题烧进熔炉，看真相能否经得起对抗。*
+*Forge contested questions in the crucible — see whether the truth holds up under adversarial fire.*
 
 </div>
