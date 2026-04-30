@@ -427,24 +427,28 @@ python main.py --topic config/my_topic.yaml
 ## 十、Phase 路线
 
 <details>
-<summary><b>Phase 1（当前）— MVP 单 judge 单 lead</b></summary>
+<summary><b>Phase 1 — MVP 单 judge 单 lead（已稳定）</b></summary>
 
 - ✅ Pro/Con Lead × 1 + Judge × 1
 - ✅ 状态机 + cite-or-lose + 简繁双向 + resume cache
 - ✅ 三档 verdict + 6 维评分
 - ✅ 异常路径保留 capture（max_turns 抛异常仍能挽救）
-- ⚠️ 单 judge 有位置/风格偏见
-- ⚠️ 无 steelman 协议（agent 可能不正面回应对方）
+- ✅ 订阅限额自动重试（10 小时容错窗口）
 </details>
 
-<details>
-<summary><b>Phase 2（下一步）— 多裁判 + 子 agent 集群</b></summary>
+<details open>
+<summary><b>Phase 2 — 多裁判 + 子 agent 集群（已实现）</b></summary>
 
-- 每方加 2 个 Researcher subagent（按文档分片）
-- 3 个 Judge 独立打分 → 中位数聚合
-- Meta-Judge 审 judge 一致性 / 偏见
-- 强制 steelman 协议：每轮先以最强方式复述对方观点
-- 谄媚检测 + 位置交换重做
+- ✅ 每方 N 个 Researcher subagent（按文档分类分片，ThreadPoolExecutor 并行）
+- ✅ N 个 Judge 独立匿名打分 → 中位数聚合
+- ✅ Meta-Judge 审一致性 + 单次定向 rescore
+- ✅ 强制 steelman 协议（K≥2 时先用最强方式复述对方观点）
+- ✅ 谄媚检测 + 位置交换重做（连续 2 轮趋同触发立场互换）
+- ✅ Cache schema_version：旧 cache 自动失效，避免污染
+
+启用：在 `config/topic.yaml` 里设 `researcher_count_per_side` /
+`scoring.judge_count` / `scoring.enable_meta_judge` / `protocol.enable_steelman` /
+`protocol.enable_position_swap`。未设置走 Phase 1 行为（向后兼容）。
 </details>
 
 <details>

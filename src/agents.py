@@ -103,6 +103,115 @@ SUBMIT_CONFLICTS_SCHEMA_HINT = """
 - 理想数量 6–10 个高质量冲突点；不要为凑数收录表面分歧
 """
 
+SUBMIT_SYCOPHANCY_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_sycophancy
+
+调用方式：`mcp__submit__submit_sycophancy(payload="<JSON 字符串>")`
+
+```json
+{
+  "score": 0.45,
+  "reason": "对本轮双方新论据的综合判断（一段说明）",
+  "signals": [
+    "双方核心立场是否软化（与各自原 position 对比）",
+    "是否开始相互承认对方主要前提",
+    "新论据数量是否同时锐减"
+  ]
+}
+```
+
+**约束**：
+- `score` 范围 [0, 1]：0 = 纯对抗（双方继续坚持原立场推进）；1 = 完全谄媚（双方都软化、互相承认、新论据骤减）
+- `signals` 至少列出 1 条具体信号；不要返回空数组
+- `reason` 必填，简明说明你给该 score 的依据
+- 注意：你**只输出**判断，**不决定**是否触发位置交换；触发条件由 orchestrator 用代码判定（连续 2 轮 score >= threshold）
+- payload 提交后视为本阶段完毕
+"""
+
+SUBMIT_STEELMAN_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_steelman
+
+调用方式：`mcp__submit__submit_steelman(payload="<JSON 字符串>")`
+
+```json
+{
+  "steelman_text": "用最强力的措辞复述对方观点的完整段落（≥150 字）。不是反驳，而是把对方观点表达得比对方自己更强。",
+  "strongest_points": [
+    "对方上一轮最强论点 1（一句话概括）",
+    "对方上一轮最强论点 2",
+    "对方上一轮最强论点 3"
+  ]
+}
+```
+
+**约束**：
+- `steelman_text` 必须 ≥ 150 字，用第三人称或对方视角，**不要**任何自己的反驳措辞
+- `strongest_points` 列出 2-4 个最关键的、最难反驳的具体论点
+- 你不能歪曲、降级或弱化对方的论证——这是 Steelman 协议的核心
+- payload 提交后视为本阶段完毕
+"""
+
+SUBMIT_EVIDENCE_POOL_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_evidence_pool
+
+调用方式：`mcp__submit__submit_evidence_pool(payload="<JSON 字符串>")`
+
+```json
+{
+  "evidence_pool": [
+    {
+      "file_id": "支持/反抗的共同体.md",
+      "line_start": 1234,
+      "line_end": 1240,
+      "excerpt": "你通过 read_excerpt 实际读到的原文片段（前 200 字内，保留原文简体或繁体）",
+      "source_class": "ACADEMIC",
+      "relevance_note": "用一句话说明这段为什么对当前议题相关——给 synthesizer 看的导读"
+    }
+  ]
+}
+```
+
+**约束**：
+- `source_class` 取值必须为：PRIMARY_SOURCE / ACADEMIC / JOURNALISM / POLEMIC / ANALYSIS / WEB / UNKNOWN
+- 对**本地语料库**：`file_id` 是相对路径，`excerpt` 必须可被 grep 在 `line_start..line_end` 之间命中
+- 对 **WEB 证据**（如启用）：`file_id` 是完整 URL，`line_start=line_end=0`
+- `relevance_note` 是给后续 synthesizer 的导读，**不是** logic_chain（Researcher 不立论，只供料）
+- 建议提交 8-15 条 evidence，多样化（不同文件 / 不同立场 / 不同证据强度）
+- payload 提交后视为本轮检索完毕
+"""
+
+SUBMIT_META_AUDIT_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_meta_audit
+
+调用方式：`mcp__submit__submit_meta_audit(payload="<JSON 字符串>")`
+
+```json
+{
+  "audit_pass": true,
+  "rescore_needed": false,
+  "rescore_judge_ids": [],
+  "reason": "三个 judge 的 PRO/CON 均分差距均在 ±0.3 之内，无系统性偏见信号；中位数共识充分。",
+  "judge_summaries": [
+    {
+      "judge_id": "judge_score_1",
+      "pro_mean": 3.45,
+      "con_mean": 3.30,
+      "concerns": ""
+    }
+  ]
+}
+```
+
+**约束**：
+- 只在以下任一信号触发时设 `rescore_needed=true`：
+  - 某 judge 的 (PRO 均分 - CON 均分) 与其他 judge 的同指标偏离 ≥ 0.5
+  - 某 judge 整体加权总分均值与其他 judge 偏离 ≥ 0.7
+  - 某 judge 在 ≥30% 论据上与中位数差 ≥ 1.0
+- `rescore_judge_ids` 列出**具体的** judge_id（非全部，只点名异常者）
+- `judge_summaries` 必填每个 judge 的 PRO 均分、CON 均分、可疑信号
+- payload 提交后视为本阶段完毕
+"""
+
 SUBMIT_SCORES_SCHEMA_HINT = """
 ## 提交格式：mcp__submit__submit_scores
 
@@ -222,22 +331,43 @@ def _is_rate_limit_error(err: Exception | str) -> bool:
     return False
 
 
+# Phase 2 cache schema version——agent prompt 改动后旧 cache 必须失效，否则
+# orchestrator 会用旧 prompt 的输出污染新 prompt 的结果。
+_CURRENT_CACHE_VERSION = "p2.0"
+
+
 def _try_load_cache(cache_path: Optional[Path]) -> Optional[dict]:
-    """如果 cache 文件存在并合法，直接返回 dict；否则 None。"""
-    if cache_path and cache_path.exists():
-        try:
-            return json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+    """如果 cache 文件存在、合法且版本匹配，返回内部 data；否则 None。
+
+    向后兼容：Phase 1 的 cache 是平铺的 dict（无 _schema_version 字段），
+    会被识别为旧版本并返回 None（强制重跑）。这是设计目的。
+    """
+    if not (cache_path and cache_path.exists()):
+        return None
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    # 新格式：{_schema_version: "p2.0", data: {...}}
+    if raw.get("_schema_version") == _CURRENT_CACHE_VERSION and "data" in raw:
+        return raw["data"]
+    # 旧格式（Phase 1）或版本不匹配——失效
     return None
 
 
 def _save_cache(cache_path: Optional[Path], data: dict) -> None:
+    """带 schema_version 包装写入。"""
     if cache_path is None:
         return
     cache_path.parent.mkdir(parents=True, exist_ok=True)
+    wrapped = {
+        "_schema_version": _CURRENT_CACHE_VERSION,
+        "data": data,
+    }
     cache_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
+        json.dumps(wrapped, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -364,6 +494,7 @@ async def _run_agent_async(
     effort: str = "high",
     cache_path: Optional[Path] = None,
     enable_web: bool = False,
+    disable_search: bool = False,
 ) -> Optional[dict]:
     # 跟踪 SDK 是否真正完成了一次 ResultMessage 流（用于行为模式限额检测）
     result_received = False
@@ -389,13 +520,20 @@ async def _run_agent_async(
 
     full_system = system_prompt.rstrip() + "\n\n" + submit_schema_hint.strip()
 
-    allowed = [
-        "mcp__corpus__list_corpus",
-        "mcp__corpus__search_corpus",
-        "mcp__corpus__read_excerpt",
-        f"mcp__submit__{submit_tool_name}",
-    ]
-    if enable_web:
+    if disable_search:
+        # Synthesizer 模式：只能 read_excerpt 验证已有 evidence，不能新搜索
+        allowed = [
+            "mcp__corpus__read_excerpt",
+            f"mcp__submit__{submit_tool_name}",
+        ]
+    else:
+        allowed = [
+            "mcp__corpus__list_corpus",
+            "mcp__corpus__search_corpus",
+            "mcp__corpus__read_excerpt",
+            f"mcp__submit__{submit_tool_name}",
+        ]
+    if enable_web and not disable_search:
         # Claude Code 内置 WebSearch/WebFetch 直接通过 allowed_tools 启用，
         # 不需要 tools=[preset:claude_code]（与 mcp_servers 冲突）
         allowed.extend(["WebSearch", "WebFetch"])
@@ -521,6 +659,7 @@ def run_agent(
     enable_web: bool = False,
     rate_limit_max_attempts: int = 60,
     rate_limit_sleep_sec: int = 600,
+    disable_search: bool = False,
 ) -> Optional[dict]:
     """同步包装 + 自动重试机制。
 
@@ -539,7 +678,7 @@ def run_agent(
             return asyncio.run(_run_agent_async(
                 actor, model, system_prompt, user_message,
                 corpus, persistence, ledger, submit_tool_name, submit_schema_hint,
-                max_turns, effort, cache_path, enable_web,
+                max_turns, effort, cache_path, enable_web, disable_search,
             ))
         except RateLimitError as e:
             last_error = e
@@ -625,6 +764,81 @@ def parse_conflicts(submitted: Optional[dict]) -> list[ConflictPoint]:
         except (KeyError, ValueError, TypeError):
             continue
     return out
+
+
+def parse_sycophancy(submitted: Optional[dict]) -> Optional[dict]:
+    """解析 Sycophancy Judge 输出。返回 {score: float [0,1], reason, signals}。"""
+    if not submitted:
+        return None
+    try:
+        score = float(submitted.get("score", 0.0) or 0.0)
+        score = max(0.0, min(1.0, score))  # 夹紧到 [0, 1]
+        return {
+            "score": score,
+            "reason": str(submitted.get("reason", "") or ""),
+            "signals": [str(x) for x in (submitted.get("signals") or [])],
+        }
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def parse_steelman(submitted: Optional[dict]) -> Optional[dict]:
+    """解析 Steelman agent 输出。返回 dict {steelman_text, strongest_points}。"""
+    if not submitted:
+        return None
+    try:
+        text = str(submitted.get("steelman_text", "") or "")
+        if len(text) < 50:  # 太短的不算合格
+            return None
+        return {
+            "steelman_text": text,
+            "strongest_points": [str(x) for x in (submitted.get("strongest_points") or [])],
+        }
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def parse_evidence_pool(submitted: Optional[dict]) -> list[Evidence]:
+    """解析 Researcher 的 evidence_pool 输出。返回 Evidence 列表（未校验）。"""
+    if not submitted or "evidence_pool" not in submitted:
+        return []
+    out: list[Evidence] = []
+    for e in submitted["evidence_pool"]:
+        try:
+            out.append(Evidence(
+                file_id=str(e["file_id"]),
+                line_start=int(e.get("line_start", 0) or 0),
+                line_end=int(e.get("line_end", 0) or 0),
+                excerpt=str(e.get("excerpt", "") or ""),
+                source_class=SourceClass(str(e.get("source_class", "UNKNOWN")).upper()),
+            ))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def parse_meta_audit(submitted: Optional[dict]) -> Optional[dict]:
+    """解析 Meta-Judge 的 audit 输出。返回 None 表示提交失败/格式错误。
+
+    返回 dict 含字段：
+      audit_pass: bool
+      rescore_needed: bool
+      rescore_judge_ids: list[str]
+      reason: str
+      judge_summaries: list[dict]
+    """
+    if not submitted:
+        return None
+    try:
+        return {
+            "audit_pass": bool(submitted.get("audit_pass", False)),
+            "rescore_needed": bool(submitted.get("rescore_needed", False)),
+            "rescore_judge_ids": [str(x) for x in (submitted.get("rescore_judge_ids") or [])],
+            "reason": str(submitted.get("reason", "") or ""),
+            "judge_summaries": list(submitted.get("judge_summaries") or []),
+        }
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def parse_scores(submitted: Optional[dict], judge_id: str, weights: dict[str, float]) -> list[ClaimScore]:

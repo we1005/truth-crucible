@@ -111,13 +111,17 @@ def _verdict_explanation(fs: FinalScores) -> str:
 def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint],
                          all_claims: list[Claim], scores: list[ClaimScore],
                          final_scores: FinalScores, ledger: TokenLedger,
-                         debate_break_reason: str | None) -> str:
+                         debate_break_reason: str | None,
+                         meta_audit: dict | None = None) -> str:
     weights = cfg.scoring["dimensions"]
     fs = final_scores
     by_claim = _scores_by_claim(scores)
 
-    pro_claims = [c for c in all_claims if c.side == Side.PRO]
-    con_claims = [c for c in all_claims if c.side == Side.CON]
+    # Phase 2 (4): 位置交换 claims 单独展示，不进入主排名
+    swap_claims = [c for c in all_claims if c.position_swapped]
+    main_claims = [c for c in all_claims if not c.position_swapped]
+    pro_claims = [c for c in main_claims if c.side == Side.PRO]
+    con_claims = [c for c in main_claims if c.side == Side.CON]
 
     # 排序：weighted_total 高的论据排前
     def claim_total(c: Claim) -> float:
@@ -173,7 +177,82 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
         parts.append(f"- **{c.id}** ({c.nature})：{c.description}")
     parts.append("")
 
-    parts.append("## 五、正方论据排名（按加权总分降序）")
+    # 判断是否多 judge 模式
+    judge_ids_seen = sorted({s.judge_id for s in scores})
+    multi_judge = len(judge_ids_seen) >= 2
+
+    # 多 judge 一致性分析章节（仅在 N≥2 时插入）
+    if multi_judge:
+        parts.append(f"## 五、Judge Panel 一致性分析（{len(judge_ids_seen)} judges）")
+        parts.append("")
+        parts.append(f"参与评审的 judges：{', '.join(judge_ids_seen)}")
+        parts.append("")
+        parts.append("**方差最大的论据（前 5）**——一致性分歧最大的评分点：")
+        parts.append("")
+        parts.append("| Claim | Side | R | 各 Judge 加权总分 | 中位数 | 极差 |")
+        parts.append("|-------|------|---|-------------------|--------|------|")
+
+        from statistics import median, pstdev
+
+        claim_variances = []
+        for c in all_claims:
+            ss = by_claim.get(c.id, [])
+            if len(ss) < 2:
+                continue
+            vals = [s.weighted_total for s in ss]
+            spread = max(vals) - min(vals)
+            claim_variances.append((c, ss, vals, spread))
+        claim_variances.sort(key=lambda x: -x[3])
+
+        for c, ss, vals, spread in claim_variances[:5]:
+            j_scores = " / ".join(f"{s.judge_id.split('_')[-1]}={s.weighted_total:.2f}" for s in ss)
+            med = median(vals)
+            parts.append(f"| `{c.id}` | {c.side.value} | R{c.round} | {j_scores} | {med:.2f} | {spread:.2f} |")
+        parts.append("")
+
+        # 每方均分对比（按 judge 拆开）
+        parts.append("**各 Judge 给两方的均分对比**——揭示是否存在系统性偏向：")
+        parts.append("")
+        parts.append("| Judge | PRO 均分 | CON 均分 | 差距 (PRO-CON) |")
+        parts.append("|-------|---------|---------|----------------|")
+        for jid in judge_ids_seen:
+            j_scores = [s for s in scores if s.judge_id == jid]
+            j_pro = [s for s in j_scores if any(c.id == s.claim_id and c.side == Side.PRO for c in all_claims)]
+            j_con = [s for s in j_scores if any(c.id == s.claim_id and c.side == Side.CON for c in all_claims)]
+            pro_avg = sum(s.weighted_total for s in j_pro) / len(j_pro) if j_pro else 0.0
+            con_avg = sum(s.weighted_total for s in j_con) / len(j_con) if j_con else 0.0
+            parts.append(f"| `{jid}` | {pro_avg:.2f} | {con_avg:.2f} | {(pro_avg - con_avg):+.2f} |")
+        parts.append("")
+
+        # Meta-Judge audit 摘要（如果有）
+        if meta_audit:
+            parts.append("### Meta-Judge Audit")
+            parts.append("")
+            audit_pass = meta_audit.get("audit_pass")
+            rescore_needed = meta_audit.get("rescore_needed")
+            rescore_ids = meta_audit.get("rescore_judge_ids", [])
+            reason = meta_audit.get("reason", "")
+            if audit_pass:
+                parts.append(f"**✅ 审计通过**：{reason}")
+            else:
+                parts.append(f"**⚠️ 审计未通过**：{reason}")
+            if rescore_needed and rescore_ids:
+                parts.append("")
+                parts.append(f"**触发 rescore 的 judge**：{', '.join('`'+j+'`' for j in rescore_ids)}")
+                parts.append("（已用新 seed 重跑这些 judge，原 score 留在 DB 但不进入聚合）")
+            parts.append("")
+            summaries = meta_audit.get("judge_summaries") or []
+            if summaries:
+                parts.append("**各 Judge 简评**：")
+                for js in summaries:
+                    jid = js.get("judge_id", "?")
+                    concerns = js.get("concerns", "")
+                    if concerns:
+                        parts.append(f"- `{jid}`：{concerns}")
+                parts.append("")
+
+    section_num = "六" if multi_judge else "五"
+    parts.append(f"## {section_num}、正方论据排名（按加权总分降序）")
     parts.append("")
     for c in pro_sorted:
         ss = by_claim.get(c.id, [])
@@ -181,8 +260,31 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
         parts.append(f"### {c.id}（均分 {avg:.2f}）")
         parts.append(f"**主张**：{c.text}")
         if ss:
-            parts.append("**分维度（中位数 / max=5）**：")
-            for s in ss[:1]:
+            if len(ss) >= 2:
+                # 多 judge：显示各 judge 加权总分 + 中位数
+                from statistics import median as _median
+                vals = sorted(s.weighted_total for s in ss)
+                parts.append(
+                    f"**多 judge 评分**：{' / '.join(f'{v:.2f}' for v in vals)}"
+                    f" → 中位数 **{_median(vals):.2f}** （极差 {vals[-1]-vals[0]:.2f}）"
+                )
+                # 取中位数 judge 显示分维度
+                mid_idx = len(ss) // 2
+                ss_sorted = sorted(ss, key=lambda s: s.weighted_total)
+                s = ss_sorted[mid_idx]
+                parts.append(
+                    f"**中位数 judge `{s.judge_id}` 分维度**："
+                    f" factuality {s.factuality.value:.1f} · "
+                    f"validity {s.validity.value:.1f} · "
+                    f"evidence {s.evidence_strength.value:.1f} · "
+                    f"responsiveness {s.responsiveness.value:.1f} · "
+                    f"novelty {s.novelty.value:.1f} · "
+                    f"robustness {s.robustness.value:.1f}"
+                )
+            else:
+                # 单 judge：保持原格式
+                s = ss[0]
+                parts.append("**分维度（max=5）**：")
                 parts.append(
                     f"- factuality {s.factuality.value:.1f} · "
                     f"validity {s.validity.value:.1f} · "
@@ -198,7 +300,8 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
                 parts.append(f"- {tag} `{ev.file_id}:{ev.line_start}-{ev.line_end}`")
         parts.append("")
 
-    parts.append("## 六、反方论据排名（按加权总分降序）")
+    con_section_num = "七" if multi_judge else "六"
+    parts.append(f"## {con_section_num}、反方论据排名（按加权总分降序）")
     parts.append("")
     for c in con_sorted:
         ss = by_claim.get(c.id, [])
@@ -206,8 +309,28 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
         parts.append(f"### {c.id}（均分 {avg:.2f}）")
         parts.append(f"**主张**：{c.text}")
         if ss:
-            parts.append("**分维度**：")
-            for s in ss[:1]:
+            if len(ss) >= 2:
+                from statistics import median as _median
+                vals = sorted(s.weighted_total for s in ss)
+                parts.append(
+                    f"**多 judge 评分**：{' / '.join(f'{v:.2f}' for v in vals)}"
+                    f" → 中位数 **{_median(vals):.2f}** （极差 {vals[-1]-vals[0]:.2f}）"
+                )
+                mid_idx = len(ss) // 2
+                ss_sorted = sorted(ss, key=lambda s: s.weighted_total)
+                s = ss_sorted[mid_idx]
+                parts.append(
+                    f"**中位数 judge `{s.judge_id}` 分维度**："
+                    f" factuality {s.factuality.value:.1f} · "
+                    f"validity {s.validity.value:.1f} · "
+                    f"evidence {s.evidence_strength.value:.1f} · "
+                    f"responsiveness {s.responsiveness.value:.1f} · "
+                    f"novelty {s.novelty.value:.1f} · "
+                    f"robustness {s.robustness.value:.1f}"
+                )
+            else:
+                s = ss[0]
+                parts.append("**分维度（max=5）**：")
                 parts.append(
                     f"- factuality {s.factuality.value:.1f} · "
                     f"validity {s.validity.value:.1f} · "
@@ -223,12 +346,37 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
                 parts.append(f"- {tag} `{ev.file_id}:{ev.line_start}-{ev.line_end}`")
         parts.append("")
 
+    # 位置交换对比（如有）
+    if swap_claims:
+        swap_pro = [c for c in swap_claims if c.side == Side.PRO]
+        swap_con = [c for c in swap_claims if c.side == Side.CON]
+        parts.append("## 附录 · 位置交换对比")
+        parts.append("")
+        parts.append("⚠️ 本次 run 触发了**谄媚检测**——双方在 ≥2 轮内立场显著趋同。")
+        parts.append("系统强制让 PRO 角色打 CON 立场（vice versa）跑了一轮验证。")
+        parts.append("以下交换轮 claims **不进入主裁定**，仅供读者对比双方原立场 vs 反立场的论据强度。")
+        parts.append("")
+        parts.append(f"**PRO 角色打 CON 立场**（{len(swap_pro)} 条）：")
+        for c in swap_pro:
+            parts.append(f"- `{c.id}`：{c.text[:80]}…")
+        parts.append("")
+        parts.append(f"**CON 角色打 PRO 立场**（{len(swap_con)} 条）：")
+        for c in swap_con:
+            parts.append(f"- `{c.id}`：{c.text[:80]}…")
+        parts.append("")
+
     # 局限性声明
+    limit_section_num = "八" if multi_judge else "七"
+    judge_count = len(judge_ids_seen)
     parts.extend([
-        "## 七、本报告的局限性",
+        f"## {limit_section_num}、本报告的局限性",
         "",
-        "1. **单一裁判**（Phase 1 MVP 限制）：本次只有 1 个 judge 打分，存在位置偏见、"
-        "风格偏见与措辞偏见的风险。Phase 2 将引入 3 judge + Meta-Judge。",
+        (f"1. **单一裁判**（Phase 1 MVP 限制）：本次只有 1 个 judge 打分，存在位置偏见、"
+         "风格偏见与措辞偏见的风险。Phase 2 将引入 3 judge + Meta-Judge。"
+         if not multi_judge else
+         f"1. **多 judge 盲审**：本次启用了 {judge_count} 个 judge 独立匿名评分，"
+         "中位数聚合降低了单一 judge 的位置/风格偏见。Meta-Judge 审计将在后续版本启用，"
+         "用于检测 judge 间系统性偏向并触发针对性 rescore。"),
         "2. **闭语料**：仅基于本仓库已分类的文档；未启用 Web 检索。如有运动相关重要新事实"
         "未收入语料，本报告无法发现。",
         "3. **同基模型**：所有 agent 使用同一系列模型（Anthropic Claude），共享其训练偏见。"
@@ -237,7 +385,10 @@ def compose_final_report(cfg: Config, run_id: str, conflicts: list[ConflictPoint
         "5. **议题措辞影响**：议题与立场措辞由人类编写，可能预设了一定倾斜，结果应放在此措辞下"
         "解读。",
         "",
-        "## 八、技术统计",
+    ])
+    tech_section_num = "九" if multi_judge else "八"
+    parts.extend([
+        f"## {tech_section_num}、技术统计",
         "",
         f"- 总 token：{ledger.total:,}（input {ledger.input_tokens:,} / output {ledger.output_tokens:,}）",
         f"- 缓存读取：{ledger.cache_read_input_tokens:,}　缓存写入：{ledger.cache_creation_input_tokens:,}",

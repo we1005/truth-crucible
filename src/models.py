@@ -64,6 +64,10 @@ class Claim(BaseModel):
     targets: list[str] = Field(default_factory=list)      # 反驳哪些 claim_id
     confidence: float = 0.5   # 0-1
     emitted_at: datetime = Field(default_factory=datetime.utcnow)
+    # Phase 2 (4): 位置交换标记
+    # True 表示这条 claim 是在"立场互换"轮产出的——即 PRO 角色在打 CON 立场
+    # （或反之）。这些 claim 不进入主评分聚合，仅在 final_report 单独展示对比。
+    position_swapped: bool = False
 
 
 class ConflictPoint(BaseModel):

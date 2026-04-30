@@ -428,24 +428,28 @@ The same source plays a different role in different questions. A book supporting
 ## 10. Roadmap
 
 <details>
-<summary><b>Phase 1 (current) — MVP: single judge, single lead per side</b></summary>
+<summary><b>Phase 1 — MVP: single judge, single lead per side (stable)</b></summary>
 
 - ✅ Pro/Con Lead × 1 + Judge × 1
 - ✅ State machine + cite-or-lose + zh bidirectional + resume cache
 - ✅ Three-tier verdict + 6-dim scoring
 - ✅ Exception-path capture preservation (max_turns errors no longer lose work)
-- ⚠️ Single judge has position / style bias risk
-- ⚠️ No steelman protocol enforcement (agents may evade direct rebuttal)
+- ✅ Subscription rate-limit auto-retry (10-hour tolerance window)
 </details>
 
-<details>
-<summary><b>Phase 2 (next) — Multi-judge + sub-agent clusters</b></summary>
+<details open>
+<summary><b>Phase 2 — Multi-judge + sub-agent clusters (implemented)</b></summary>
 
-- 2 Researcher sub-agents per side (sharded by document)
-- 3 independent Judges → median aggregation
-- Meta-Judge auditing inter-judge consistency / bias
-- Mandatory steelman protocol: each round must first restate the opponent's argument at maximum strength
-- Sycophancy detection + position-swap re-runs
+- ✅ N Researcher sub-agents per side (sharded by classification, parallel via ThreadPoolExecutor)
+- ✅ N independent Judges, each with different anonymize seed → median aggregation
+- ✅ Meta-Judge auditing inter-judge consistency + single targeted rescore (hard cap)
+- ✅ Mandatory steelman protocol: round K≥2 first restates opponent at maximum strength
+- ✅ Sycophancy detection (LLM judge with [0,1] score) + position-swap round (PRO argues CON's position)
+- ✅ Cache schema_version: Phase 1 caches auto-invalidate under Phase 2 code
+
+Enable in `config/topic.yaml` via `researcher_count_per_side` /
+`scoring.judge_count` / `scoring.enable_meta_judge` / `protocol.enable_steelman` /
+`protocol.enable_position_swap`. Unset defaults to Phase 1 behavior.
 </details>
 
 <details>
