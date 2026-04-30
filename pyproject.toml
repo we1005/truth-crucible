@@ -1,0 +1,15 @@
+[project]
+name = "truth-crucible"
+version = "0.1.0"
+description = "Adversarial multi-agent debate over a classified document corpus, powered by Claude Agent SDK"
+requires-python = ">=3.10"
+dependencies = [
+    "claude-agent-sdk>=0.1.0",
+    "pydantic>=2.5.0",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]

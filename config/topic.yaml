@@ -1,0 +1,71 @@
+# Truth Crucible · 公开 Demo 议题：美国是否应该禁枪？
+#
+# 这是个公共议题，可以安全公开讨论；语料库使用 examples/sample_corpus/ 下的
+# 公开领域种子文档 + WebSearch 补充。clone 仓库后开箱即跑。
+
+topic:
+  question: |
+    美国是否应该实行严格的枪支管控（含禁止民用半自动步枪、全国统一背景调查、
+    枪支登记制度）？
+  pro_position: |
+    应该。严格枪支管控可显著降低枪支暴力死亡率与大规模枪击事件频次；公共
+    卫生、刑事司法和比较国际的证据均支持加强管控；第二修正案的当代司法
+    解释亦承认合理监管空间（District of Columbia v. Heller, 2008）。
+  con_position: |
+    不应该。第二修正案保护个人持枪权是宪法核心；严格管控对降低暴力的
+    实际效果有限（多数枪支犯罪发生在已非法的领域），却对守法公民的
+    自卫权与权利对抗暴政的能力造成实质损害；现有问题应通过精神健康、
+    社区治理、执法资源等手段解决，而非限制枪支本身。
+  context: |
+    本议题在事实层面（如管控措施实证效果、枪支犯罪统计、其他国家比较）
+    与价值层面（如宪法权利、自由 vs 安全、联邦 vs 州权力）均有重大分歧。
+    本 demo 启用 WebSearch 以补充本地种子语料库不足的事实。
+
+corpus:
+  root: "examples/sample_corpus"   # 相对于 truth-crucible/ 的 demo 语料库
+  classes:
+    PRO:
+      dir: "PRO"
+      include_in_pro_lead_context: true
+      include_in_con_lead_context: true
+    CON:
+      dir: "CON"
+      include_in_pro_lead_context: true
+      include_in_con_lead_context: true
+    CRITICAL_OF_BOTH:
+      dir: "CRITICAL_OF_BOTH"
+      include_in_pro_lead_context: true
+      include_in_con_lead_context: true
+  analysis_suffix: "_analysis.md"
+
+models:
+  pro_lead: "sonnet"
+  con_lead: "sonnet"
+  judge: "opus"
+  meta_judge: "opus"
+
+protocol:
+  max_rounds: 2                # demo 议题用 2 轮即可
+  initial_claims_per_side: 3
+  max_evidence_per_claim: 3
+  convergence_epsilon: 0.2
+  enable_steelman: true
+  max_turns_lead: 40
+  max_turns_judge: 25
+  agent_effort: "high"
+  enable_web_for_lead: true    # demo 启用 WebSearch 补充本地种子语料
+
+scoring:
+  dimensions:
+    factuality: 0.25
+    validity: 0.20
+    evidence_strength: 0.20
+    responsiveness: 0.15
+    novelty: 0.10
+    robustness: 0.10
+  verdict_thresholds:
+    resolved_min_gap: 1.5
+    contested_min_gap: 0.5
+
+budget:
+  max_tokens_per_run: 1000000

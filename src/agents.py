@@ -1,0 +1,535 @@
+"""Agent 层：基于 Claude Agent SDK，使用 Claude Code 登录态而非 API key。
+
+Phase 1 MVP：
+- 三个角色：Pro Lead / Con Lead / Judge（CONFLICT 与 SCORING 阶段共用同一模型，分别加载不同 system prompt）
+- 通过 in-process MCP tools 暴露语料库（list_corpus / search_corpus / read_excerpt）
+- 通过 in-process MCP tools 捕获结构化输出（submit_claims / submit_conflicts / submit_scores）
+  - 由于 @tool 的 input_schema 简单类型友好性所限，submit 工具接受 `payload` 为 JSON 字符串，由 schema_hint 在 system prompt 中约束格式，再由本模块在解析后转 Pydantic 模型
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ResultMessage,
+    SystemMessage,
+    TextBlock,
+    ToolUseBlock,
+    create_sdk_mcp_server,
+    query,
+    tool,
+)
+
+from .corpus import Corpus
+from .models import (
+    Claim, ClaimScore, ConflictPoint, DimensionScore, Evidence, Side, SourceClass,
+)
+
+
+# ============================================================
+#                      Submit JSON schemas
+# ============================================================
+# 这些文本会拼到 agent 的 system prompt 末尾，告诉它 submit_* 工具的 payload 格式。
+
+SUBMIT_CLAIMS_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_claims
+
+调用方式：`mcp__submit__submit_claims(payload="<JSON 字符串>")`
+
+payload 必须是合法的 JSON 字符串，结构如下：
+
+```json
+{
+  "claims": [
+    {
+      "id": "C-PRO-R0-01",
+      "text": "你的论据主张（一句话）",
+      "logic_chain": ["推理步骤1", "推理步骤2", "..."],
+      "vulnerability": "你主动声明的本论据弱点",
+      "targets": ["C-CON-R1-02"],
+      "confidence": 0.7,
+      "evidence": [
+        {
+          "file_id": "支持/反抗的共同体.md",
+          "line_start": 1234,
+          "line_end": 1240,
+          "excerpt": "你通过 read_excerpt 实际读到的原文片段，必须直接拷贝（前 200 字内），不可改写或意译",
+          "source_class": "ACADEMIC"
+        }
+      ]
+    }
+  ]
+}
+```
+
+**约束**：
+- `source_class` 取值必须为：PRIMARY_SOURCE / ACADEMIC / JOURNALISM / POLEMIC / ANALYSIS / WEB / UNKNOWN
+- 对**本地语料库**证据：`file_id` 是相对路径（如 `支持/反抗的共同体.md`），`excerpt` 必须可被 grep 在 `line_start..line_end` 之间命中
+- 对 **WEB 证据**（来自 WebSearch / WebFetch）：`file_id` 必须是完整 URL（http(s):// 开头），`line_start=line_end=0` 即可，`excerpt` 是从该网页拷贝的关键文本片段（≥12 字），`source_class` 必须填 `WEB`
+- 未通过校验的 evidence 将被丢弃
+- 每条 claim 至少 1 条 evidence，建议 1–3 条
+- payload 提交后视为本轮发言完毕
+"""
+
+SUBMIT_CONFLICTS_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_conflicts
+
+调用方式：`mcp__submit__submit_conflicts(payload="<JSON 字符串>")`
+
+```json
+{
+  "conflicts": [
+    {
+      "id": "CF-01",
+      "description": "冲突点的具体描述（一句话，可辩论）",
+      "pro_claim_ids": ["C-PRO-R0-01", "C-PRO-R0-03"],
+      "con_claim_ids": ["C-CON-R0-02"],
+      "nature": "factual"
+    }
+  ]
+}
+```
+
+**约束**：
+- `nature` 取值必须为：factual / valuation / interpretive / methodological
+- 理想数量 6–10 个高质量冲突点；不要为凑数收录表面分歧
+"""
+
+SUBMIT_SCORES_SCHEMA_HINT = """
+## 提交格式：mcp__submit__submit_scores
+
+调用方式：`mcp__submit__submit_scores(payload="<JSON 字符串>")`
+
+```json
+{
+  "scores": [
+    {
+      "claim_id": "C-PRO-R0-01",
+      "factuality":        {"value": 4.0, "comment": "..."},
+      "validity":          {"value": 3.5, "comment": "..."},
+      "evidence_strength": {"value": 4.0, "comment": "..."},
+      "responsiveness":    {"value": 3.0, "comment": "..."},
+      "novelty":           {"value": 2.5, "comment": "..."},
+      "robustness":        {"value": 3.5, "comment": "..."}
+    }
+  ]
+}
+```
+
+**约束**：
+- 每个维度 value ∈ [0, 5]，可以是一位小数
+- 必须对**每一条**论据评分（既包括 Side_A 也包括 Side_B）
+- comment 字段简短一句即可
+"""
+
+
+# ============================================================
+#                      Token Ledger
+# ============================================================
+
+@dataclass
+class TokenLedger:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    total_cost_usd: float = 0.0
+    by_actor: dict[str, dict] = field(default_factory=dict)
+
+    def add(self, actor: str, usage: dict, cost: float = 0.0) -> None:
+        d = self.by_actor.setdefault(actor, {
+            "input": 0, "output": 0, "cache_create": 0, "cache_read": 0,
+            "cost_usd": 0.0, "calls": 0,
+        })
+        d["calls"] += 1
+        in_tok = int(usage.get("input_tokens", 0) or 0)
+        out_tok = int(usage.get("output_tokens", 0) or 0)
+        cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
+        cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+        d["input"] += in_tok
+        d["output"] += out_tok
+        d["cache_create"] += cc
+        d["cache_read"] += cr
+        d["cost_usd"] += cost
+        self.input_tokens += in_tok
+        self.output_tokens += out_tok
+        self.cache_creation_input_tokens += cc
+        self.cache_read_input_tokens += cr
+        self.total_cost_usd += cost
+
+    @property
+    def total(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    def summary(self) -> dict:
+        return {
+            "input": self.input_tokens,
+            "output": self.output_tokens,
+            "cache_create": self.cache_creation_input_tokens,
+            "cache_read": self.cache_read_input_tokens,
+            "total": self.total,
+            "cost_usd": round(self.total_cost_usd, 4),
+            "by_actor": self.by_actor,
+        }
+
+
+# ============================================================
+#                      Submit capture
+# ============================================================
+
+class SubmitCapture:
+    def __init__(self) -> None:
+        self.value: Optional[dict] = None
+        self.error: Optional[str] = None
+
+
+def _try_load_cache(cache_path: Optional[Path]) -> Optional[dict]:
+    """如果 cache 文件存在并合法，直接返回 dict；否则 None。"""
+    if cache_path and cache_path.exists():
+        try:
+            return json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+def _save_cache(cache_path: Optional[Path], data: dict) -> None:
+    if cache_path is None:
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+# ============================================================
+#                      MCP server builders
+# ============================================================
+
+def _build_corpus_mcp(corpus: Corpus, persistence, actor: str):
+    @tool(
+        "list_corpus",
+        "列出语料库可用文档。可按 classification（PRO/CON/CRITICAL_OF_BOTH）与 only_analysis 过滤。",
+        {"classification": str, "only_analysis": bool},
+    )
+    async def list_corpus_tool(args: dict[str, Any]) -> dict:
+        cls_arg = args.get("classification") or None
+        only_analysis = args.get("only_analysis")
+        if isinstance(only_analysis, str):
+            only_analysis = only_analysis.lower() == "true"
+        result = corpus.list_corpus(classification=cls_arg, only_analysis=only_analysis)
+        text = json.dumps(result, ensure_ascii=False)
+        if persistence:
+            persistence.append_event(actor, "tool_use", {
+                "tool": "list_corpus", "input": args, "result_count": len(result),
+            })
+        return {"content": [{"type": "text", "text": text[:8000]}]}
+
+    @tool(
+        "read_excerpt",
+        "读取指定文件的指定行段（最多 80 行 / 6000 字）。返回原文文本。读取后请把 excerpt 直接拷贝到证据。",
+        {"file_id": str, "line_start": int, "line_end": int},
+    )
+    async def read_excerpt_tool(args: dict[str, Any]) -> dict:
+        try:
+            file_id = str(args["file_id"])
+            line_start = int(args["line_start"])
+            line_end = int(args["line_end"])
+            text = corpus.read_excerpt(file_id, line_start, line_end, max_lines=80)
+            if persistence:
+                persistence.append_event(actor, "tool_use", {
+                    "tool": "read_excerpt",
+                    "input": {"file_id": file_id, "line_start": line_start, "line_end": line_end},
+                    "preview": text[:200],
+                })
+            return {"content": [{"type": "text", "text": text[:6000]}]}
+        except Exception as e:
+            return {
+                "content": [{"type": "text", "text": f"[error] {e!r}"}],
+                "isError": True,
+            }
+
+    @tool(
+        "search_corpus",
+        "关键词搜索（≥2 字符），返回每条命中所在文件 + 行号 + 预览。",
+        {"query": str, "classification": str, "only_analysis": bool},
+    )
+    async def search_corpus_tool(args: dict[str, Any]) -> dict:
+        cls_arg = args.get("classification") or None
+        only_analysis = args.get("only_analysis")
+        if isinstance(only_analysis, str):
+            only_analysis = only_analysis.lower() == "true"
+        result = corpus.search_corpus(
+            query=str(args.get("query", "")),
+            classification=cls_arg,
+            only_analysis=only_analysis,
+        )
+        text = json.dumps(result, ensure_ascii=False)
+        if persistence:
+            persistence.append_event(actor, "tool_use", {
+                "tool": "search_corpus", "input": args, "hit_count": len(result),
+            })
+        return {"content": [{"type": "text", "text": text[:12000]}]}
+
+    return create_sdk_mcp_server(
+        name="corpus", version="0.1.0",
+        tools=[list_corpus_tool, read_excerpt_tool, search_corpus_tool],
+    )
+
+
+def _build_submit_mcp(submit_name: str, capture: SubmitCapture, persistence, actor: str):
+    @tool(
+        submit_name,
+        "提交结构化输出（JSON 字符串 payload）。提交后立即结束本次发言，不要再有任何后续工具调用或文字输出。",
+        {"payload": str},
+    )
+    async def submit_tool_fn(args: dict[str, Any]) -> dict:
+        payload = args.get("payload", "")
+        try:
+            data = json.loads(payload) if isinstance(payload, str) else payload
+            capture.value = data
+            capture.error = None
+            if persistence:
+                persistence.append_event(actor, "submit", {
+                    "tool": submit_name, "size_bytes": len(payload) if isinstance(payload, str) else 0,
+                })
+            return {"content": [{"type": "text", "text": "已收到 payload。请立即结束本次发言。"}]}
+        except json.JSONDecodeError as e:
+            capture.error = f"JSON parse error: {e}"
+            return {
+                "content": [{"type": "text", "text": f"JSON 解析失败：{e}。请用合法 JSON 重新提交。"}],
+                "isError": True,
+            }
+
+    return create_sdk_mcp_server(
+        name="submit", version="0.1.0", tools=[submit_tool_fn],
+    )
+
+
+# ============================================================
+#                      Run an agent
+# ============================================================
+
+async def _run_agent_async(
+    actor: str,
+    model: str,
+    system_prompt: str,
+    user_message: str,
+    corpus: Corpus,
+    persistence,
+    ledger: TokenLedger,
+    submit_tool_name: str,
+    submit_schema_hint: str,
+    max_turns: int = 30,
+    effort: str = "high",
+    cache_path: Optional[Path] = None,
+    enable_web: bool = False,
+) -> Optional[dict]:
+    # Resume 命中：直接返回 cache
+    cached = _try_load_cache(cache_path)
+    if cached is not None:
+        persistence.append_event(actor, "cache_hit", {
+            "cache_path": str(cache_path), "claims_or_size": (
+                len(cached.get("claims", [])) if "claims" in cached
+                else len(cached.get("conflicts", [])) if "conflicts" in cached
+                else len(cached.get("scores", [])) if "scores" in cached
+                else 0
+            ),
+        })
+        return cached
+
+    capture = SubmitCapture()
+    corpus_mcp = _build_corpus_mcp(corpus, persistence, actor)
+    submit_mcp = _build_submit_mcp(submit_tool_name, capture, persistence, actor)
+
+    full_system = system_prompt.rstrip() + "\n\n" + submit_schema_hint.strip()
+
+    allowed = [
+        "mcp__corpus__list_corpus",
+        "mcp__corpus__search_corpus",
+        "mcp__corpus__read_excerpt",
+        f"mcp__submit__{submit_tool_name}",
+    ]
+    if enable_web:
+        # Claude Code 内置 WebSearch/WebFetch 直接通过 allowed_tools 启用，
+        # 不需要 tools=[preset:claude_code]（与 mcp_servers 冲突）
+        allowed.extend(["WebSearch", "WebFetch"])
+
+    options = ClaudeAgentOptions(
+        model=model,
+        system_prompt=full_system,
+        mcp_servers={"corpus": corpus_mcp, "submit": submit_mcp},
+        allowed_tools=allowed,
+        permission_mode="bypassPermissions",
+        max_turns=max_turns,
+        effort=effort,
+    )
+
+    persistence.append_event(actor, "agent_start", {"model": model, "max_turns": max_turns})
+
+    try:
+        async for message in query(prompt=user_message, options=options):
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        text = (block.text or "").strip()
+                        if text:
+                            persistence.append_event(actor, "text", {"text": text[:600]})
+                    elif isinstance(block, ToolUseBlock):
+                        # 已经在 tool 函数里 log 过；这里不重复
+                        pass
+            elif isinstance(message, ResultMessage):
+                usage = message.usage or {}
+                if not isinstance(usage, dict):
+                    usage = dict(usage) if usage else {}
+                cost = float(getattr(message, "total_cost_usd", 0.0) or 0.0)
+                ledger.add(actor, usage, cost)
+                persistence.append_event(actor, "agent_result", {
+                    "subtype": getattr(message, "subtype", None),
+                    "num_turns": getattr(message, "num_turns", None),
+                    "input": int(usage.get("input_tokens", 0) or 0),
+                    "output": int(usage.get("output_tokens", 0) or 0),
+                    "cache_read": int(usage.get("cache_read_input_tokens", 0) or 0),
+                    "cache_create": int(usage.get("cache_creation_input_tokens", 0) or 0),
+                    "cost_usd": round(cost, 4),
+                })
+            elif isinstance(message, SystemMessage):
+                # 元信息，可静默
+                pass
+    except Exception as e:
+        # 关键：不要 return None，要 fall-through 检查 capture.value——
+        # SDK 在 max_turns 触发时会抛 exit_code=1 异常，但 agent 可能已经成功 submit 过。
+        persistence.append_event(actor, "agent_error", {
+            "error": repr(e),
+            "had_capture": capture.value is not None,
+        })
+
+    if capture.value is None:
+        persistence.append_event(actor, "no_submit", {"hint": "agent 未在 max_turns 内调用 submit 工具"})
+    else:
+        _save_cache(cache_path, capture.value)
+        persistence.append_event(actor, "cache_saved", {"path": str(cache_path) if cache_path else None})
+    return capture.value
+
+
+def run_agent(
+    actor: str,
+    model: str,
+    system_prompt: str,
+    user_message: str,
+    corpus: Corpus,
+    persistence,
+    ledger: TokenLedger,
+    submit_tool_name: str,
+    submit_schema_hint: str,
+    max_turns: int = 30,
+    effort: str = "high",
+    cache_path: Optional[Path] = None,
+    enable_web: bool = False,
+) -> Optional[dict]:
+    """同步包装：每次新建独立 event loop。"""
+    return asyncio.run(_run_agent_async(
+        actor, model, system_prompt, user_message,
+        corpus, persistence, ledger, submit_tool_name, submit_schema_hint,
+        max_turns, effort, cache_path, enable_web,
+    ))
+
+
+# ============================================================
+#                      Output parsers
+# ============================================================
+
+def parse_claims(submitted: Optional[dict], side: Side, round_num: int) -> list[Claim]:
+    if not submitted or "claims" not in submitted:
+        return []
+    out: list[Claim] = []
+    for c in submitted["claims"]:
+        evs: list[Evidence] = []
+        for e in c.get("evidence", []) or []:
+            try:
+                evs.append(Evidence(
+                    file_id=str(e["file_id"]),
+                    line_start=int(e["line_start"]),
+                    line_end=int(e["line_end"]),
+                    excerpt=str(e.get("excerpt", "") or ""),
+                    source_class=SourceClass(str(e.get("source_class", "UNKNOWN")).upper()),
+                ))
+            except (KeyError, ValueError, TypeError):
+                continue
+        try:
+            out.append(Claim(
+                id=str(c["id"]),
+                side=side,
+                round=round_num,
+                text=str(c["text"]),
+                evidence=evs,
+                logic_chain=[str(s) for s in (c.get("logic_chain") or [])],
+                vulnerability=str(c.get("vulnerability", "") or ""),
+                targets=[str(t) for t in (c.get("targets") or [])],
+                confidence=float(c.get("confidence", 0.5) or 0.5),
+            ))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def parse_conflicts(submitted: Optional[dict]) -> list[ConflictPoint]:
+    if not submitted or "conflicts" not in submitted:
+        return []
+    out: list[ConflictPoint] = []
+    for c in submitted["conflicts"]:
+        try:
+            out.append(ConflictPoint(
+                id=str(c["id"]),
+                description=str(c["description"]),
+                pro_claim_ids=[str(x) for x in (c.get("pro_claim_ids") or [])],
+                con_claim_ids=[str(x) for x in (c.get("con_claim_ids") or [])],
+                nature=str(c.get("nature", "") or ""),
+            ))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
+
+
+def parse_scores(submitted: Optional[dict], judge_id: str, weights: dict[str, float]) -> list[ClaimScore]:
+    if not submitted or "scores" not in submitted:
+        return []
+    out: list[ClaimScore] = []
+    dims_keys = ("factuality", "validity", "evidence_strength",
+                 "responsiveness", "novelty", "robustness")
+    for s in submitted["scores"]:
+        try:
+            dims = {}
+            for k in dims_keys:
+                v = s.get(k)
+                if isinstance(v, dict):
+                    dims[k] = DimensionScore(
+                        value=float(v.get("value", 0.0) or 0.0),
+                        comment=str(v.get("comment", "") or ""),
+                    )
+                elif isinstance(v, (int, float)):
+                    dims[k] = DimensionScore(value=float(v), comment="")
+                else:
+                    dims[k] = DimensionScore(value=2.5, comment="missing dimension; defaulted")
+            weighted = sum(dims[k].value * float(weights.get(k, 0)) for k in dims_keys)
+            out.append(ClaimScore(
+                claim_id=str(s["claim_id"]),
+                judge_id=judge_id,
+                factuality=dims["factuality"],
+                validity=dims["validity"],
+                evidence_strength=dims["evidence_strength"],
+                responsiveness=dims["responsiveness"],
+                novelty=dims["novelty"],
+                robustness=dims["robustness"],
+                weighted_total=weighted,
+            ))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out
