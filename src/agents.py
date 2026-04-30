@@ -365,6 +365,11 @@ async def _run_agent_async(
     cache_path: Optional[Path] = None,
     enable_web: bool = False,
 ) -> Optional[dict]:
+    # 跟踪 SDK 是否真正完成了一次 ResultMessage 流（用于行为模式限额检测）
+    result_received = False
+    sdk_started = False
+    real_work_done = False   # ResultMessage 显示真实工作（cost>0 或 num_turns>1）
+    start_time = time.monotonic()
     # Resume 命中：直接返回 cache
     cached = _try_load_cache(cache_path)
     if cached is not None:
@@ -409,6 +414,7 @@ async def _run_agent_async(
 
     try:
         async for message in query(prompt=user_message, options=options):
+            sdk_started = True
             if isinstance(message, AssistantMessage):
                 for block in message.content:
                     if isinstance(block, TextBlock):
@@ -419,10 +425,15 @@ async def _run_agent_async(
                         # 已经在 tool 函数里 log 过；这里不重复
                         pass
             elif isinstance(message, ResultMessage):
+                result_received = True
                 usage = message.usage or {}
                 if not isinstance(usage, dict):
                     usage = dict(usage) if usage else {}
                 cost = float(getattr(message, "total_cost_usd", 0.0) or 0.0)
+                num_turns_val = int(getattr(message, "num_turns", 0) or 0)
+                # 判断是否是"真实工作"还是"子进程秒崩的占位 result"
+                if cost > 0.005 or num_turns_val > 1:
+                    real_work_done = True
                 ledger.add(actor, usage, cost)
                 persistence.append_event(actor, "agent_result", {
                     "subtype": getattr(message, "subtype", None),
@@ -437,11 +448,46 @@ async def _run_agent_async(
                 # 元信息，可静默
                 pass
     except Exception as e:
-        is_rl = _is_rate_limit_error(e)
+        # 多重限额检测策略：
+        # 1) 文本关键词匹配（rate limit / 5-hour / 429 等）— 显式信号
+        # 2) 行为模式：elapsed < 15s + claude CLI 子进程异常（"exit code 1"）
+        #    = 子进程被秒拒（订阅限额最典型特征）
+        # 3) 子进程零启动（没收到任何 SDK 消息）— 也是秒拒
+        # 4) 启动了但只产生空 ResultMessage（cost=0 且 num_turns≤1）— SDK 占位 result
+        # 之所以需要这么多策略：SDK 把 claude CLI 的限额拒绝包装成通用 "Command
+        # failed with exit code 1"，stderr 被吞掉，文本完全没有限额关键词。
+        elapsed = time.monotonic() - start_time
+        keyword_match = _is_rate_limit_error(e)
+        looks_like_subprocess_fail = (
+            "exit code" in str(e).lower() and "command failed" in str(e).lower()
+        )
+        quick_fail = elapsed < 15.0 and looks_like_subprocess_fail
+        no_real_work = looks_like_subprocess_fail and not real_work_done
+
+        is_rl = keyword_match or quick_fail or no_real_work or (
+            looks_like_subprocess_fail and not sdk_started
+        )
+
+        if keyword_match:
+            reason = "keyword"
+        elif quick_fail:
+            reason = f"quick_fail({elapsed:.1f}s)"
+        elif not sdk_started and looks_like_subprocess_fail:
+            reason = "no_sdk_start"
+        elif no_real_work:
+            reason = "no_real_work"
+        else:
+            reason = None
+
         persistence.append_event(actor, "agent_error", {
             "error": repr(e),
             "had_capture": capture.value is not None,
+            "sdk_started": sdk_started,
+            "result_received": result_received,
+            "real_work_done": real_work_done,
+            "elapsed_sec": round(elapsed, 1),
             "rate_limit": is_rl,
+            "rate_limit_reason": reason,
         })
         # 订阅/速率限额：仅当本轮 agent 未 submit 时才向上抛（让 run_agent 重试）
         # 如果已经 submit 过（capture.value 非空），保留结果不重试，因为 capture 已经
