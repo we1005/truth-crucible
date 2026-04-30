@@ -220,6 +220,11 @@ sequenceDiagram
 <td>Each agent's submit payload is dumped to <code>cache/&lt;actor&gt;.json</code> immediately; <code>--resume &lt;run_id&gt;</code> skips completed stages</td>
 </tr>
 <tr>
+<td><b>Auto-retry on rate limit</b></td>
+<td>Claude Code's 5-hour window exhaustion crashes the whole run; unsupervised 10-hour debates need to survive limits</td>
+<td>SDK exceptions are pattern-matched for rate-limit signatures (rate limit / 5-hour / 429 etc) → <code>RateLimitError</code> bubbles to <code>run_agent</code> → sleeps 10 min and auto-retries, up to 60 times (10-hour tolerance window). Each retry logs a <code>rate_limit_hit</code> event</td>
+</tr>
+<tr>
 <td><b>Position-label inversion</b></td>
 <td>The same source serves different sides depending on the question</td>
 <td>The prompt explicitly tells agents: "look at the question first, then choose which classification folder to mine"</td>

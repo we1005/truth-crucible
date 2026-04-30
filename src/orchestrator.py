@@ -245,6 +245,10 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
     max_turns_judge = int(cfg.protocol.get("max_turns_judge", 24))
     agent_effort = str(cfg.protocol.get("agent_effort", "high"))
     enable_web_for_lead = bool(cfg.protocol.get("enable_web_for_lead", False))
+    # 订阅限额自动重试配置
+    rl_cfg = cfg.protocol.get("rate_limit_retry", {}) or {}
+    rl_max_attempts = int(rl_cfg.get("max_attempts", 60))
+    rl_sleep_sec = int(rl_cfg.get("sleep_sec", 600))
 
     # ============ Phase 1: PROPOSE ============
     persistence.append_event("orchestrator", "phase_change", {"to": "PROPOSE"})
@@ -266,6 +270,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
         max_turns=max_turns_lead,
         effort=agent_effort,
         cache_path=cache_dir / "pro_lead.json",
+        rate_limit_max_attempts=rl_max_attempts,
+        rate_limit_sleep_sec=rl_sleep_sec,
         enable_web=enable_web_for_lead,
     )
     pro_claims = parse_claims(pro_submitted, Side.PRO, round_num=0)
@@ -285,6 +291,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
         max_turns=max_turns_lead,
         effort=agent_effort,
         cache_path=cache_dir / "con_lead.json",
+        rate_limit_max_attempts=rl_max_attempts,
+        rate_limit_sleep_sec=rl_sleep_sec,
         enable_web=enable_web_for_lead,
     )
     con_claims = parse_claims(con_submitted, Side.CON, round_num=0)
@@ -318,6 +326,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
         max_turns=max_turns_judge,
         effort=agent_effort,
         cache_path=cache_dir / "judge_conflict.json",
+        rate_limit_max_attempts=rl_max_attempts,
+        rate_limit_sleep_sec=rl_sleep_sec,
     )
     conflicts = parse_conflicts(conflict_submitted)
     persistence.save_conflicts(conflicts)
@@ -361,6 +371,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
             max_turns=max_turns_lead,
             effort=agent_effort,
             cache_path=cache_dir / f"pro_lead_R{k}.json",
+            rate_limit_max_attempts=rl_max_attempts,
+            rate_limit_sleep_sec=rl_sleep_sec,
             enable_web=enable_web_for_lead,
         )
         pro_round_claims = parse_claims(pro_submit, Side.PRO, round_num=k)
@@ -390,6 +402,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
             max_turns=max_turns_lead,
             effort=agent_effort,
             cache_path=cache_dir / f"con_lead_R{k}.json",
+            rate_limit_max_attempts=rl_max_attempts,
+            rate_limit_sleep_sec=rl_sleep_sec,
             enable_web=enable_web_for_lead,
         )
         con_round_claims = parse_claims(con_submit, Side.CON, round_num=k)
@@ -440,6 +454,8 @@ def run_truth_crucible(cfg: Config, run_id: str, run_path: Path) -> dict[str, An
         max_turns=max_turns_judge,
         effort=agent_effort,
         cache_path=cache_dir / "judge_score.json",
+        rate_limit_max_attempts=rl_max_attempts,
+        rate_limit_sleep_sec=rl_sleep_sec,
     )
     scores = parse_scores(scores_submit, judge_id="judge_score", weights=weights)
     persistence.save_scores(scores)

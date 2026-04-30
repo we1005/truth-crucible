@@ -220,6 +220,11 @@ sequenceDiagram
 <td>每个 agent submit 后立即 dump <code>cache/&lt;actor&gt;.json</code>；<code>--resume &lt;run_id&gt;</code> 自动跳过已完成阶段</td>
 </tr>
 <tr>
+<td><b>订阅限额自动重试</b></td>
+<td>Claude Code 5 小时窗口耗尽时整个 run 会崩，10 小时长跑无人值守</td>
+<td>识别 SDK 异常文本（rate limit / 5-hour / 429 等关键词）→ <code>RateLimitError</code> 抛到 <code>run_agent</code> → sleep 10 分钟自动重试，最多 60 次（10 小时容错）。期间事件流写 <code>rate_limit_hit</code></td>
+</tr>
+<tr>
 <td><b>立场标签反转</b></td>
 <td>同一语料库在不同议题中可能是不同方的弹药</td>
 <td>prompt 显式提醒 agent："先看议题方向，再决定从哪类语料库取材"</td>

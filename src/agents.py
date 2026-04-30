@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -187,6 +189,37 @@ class SubmitCapture:
     def __init__(self) -> None:
         self.value: Optional[dict] = None
         self.error: Optional[str] = None
+
+
+class RateLimitError(Exception):
+    """Claude Code 订阅触发限额（5 小时窗口或日额度）。调用方可 sleep 后重试。"""
+    pass
+
+
+# 订阅限额错误文本特征（覆盖 Claude Code CLI 与 SDK 常见报错）
+_RATE_LIMIT_PATTERNS = [
+    r"rate[\s_-]?limit",
+    r"usage[\s_-]?limit",
+    r"5-hour",
+    r"5 hour",
+    r"limit\s+reached",
+    r"limit\s+exceeded",
+    r"quota\s+exceeded",
+    r"too many requests",
+    r"resets?\s+at",
+    r"please\s+wait",
+    r"throttl",
+    r"\b429\b",
+]
+
+
+def _is_rate_limit_error(err: Exception | str) -> bool:
+    """判断异常是否属于订阅/速率限额。返回 True 则调用方应 sleep 后重试。"""
+    text = str(err).lower()
+    for pat in _RATE_LIMIT_PATTERNS:
+        if re.search(pat, text):
+            return True
+    return False
 
 
 def _try_load_cache(cache_path: Optional[Path]) -> Optional[dict]:
@@ -404,12 +437,19 @@ async def _run_agent_async(
                 # 元信息，可静默
                 pass
     except Exception as e:
-        # 关键：不要 return None，要 fall-through 检查 capture.value——
-        # SDK 在 max_turns 触发时会抛 exit_code=1 异常，但 agent 可能已经成功 submit 过。
+        is_rl = _is_rate_limit_error(e)
         persistence.append_event(actor, "agent_error", {
             "error": repr(e),
             "had_capture": capture.value is not None,
+            "rate_limit": is_rl,
         })
+        # 订阅/速率限额：仅当本轮 agent 未 submit 时才向上抛（让 run_agent 重试）
+        # 如果已经 submit 过（capture.value 非空），保留结果不重试，因为 capture 已经
+        # 收到完整 payload，max_turns 之后的清理异常对结果无害。
+        if is_rl and capture.value is None:
+            raise RateLimitError(str(e)) from e
+        # max_turns 抛异常但 agent 已 submit 过——fall through，保留 capture
+        # （SDK 在 max_turns 触发时会抛 exit_code=1 异常，但 agent 可能已经成功 submit 过）
 
     if capture.value is None:
         persistence.append_event(actor, "no_submit", {"hint": "agent 未在 max_turns 内调用 submit 工具"})
@@ -433,13 +473,56 @@ def run_agent(
     effort: str = "high",
     cache_path: Optional[Path] = None,
     enable_web: bool = False,
+    rate_limit_max_attempts: int = 60,
+    rate_limit_sleep_sec: int = 600,
 ) -> Optional[dict]:
-    """同步包装：每次新建独立 event loop。"""
-    return asyncio.run(_run_agent_async(
-        actor, model, system_prompt, user_message,
-        corpus, persistence, ledger, submit_tool_name, submit_schema_hint,
-        max_turns, effort, cache_path, enable_web,
-    ))
+    """同步包装 + 自动重试机制。
+
+    每次调用启动独立的 asyncio event loop。如果触发订阅/速率限额（5-hour
+    窗口或日额度），会自动 sleep 后重试，直到达到 max_attempts 上限。
+
+    参数：
+      rate_limit_max_attempts  最多尝试次数（含首次调用），默认 60 次
+      rate_limit_sleep_sec     每次重试前 sleep 多久，默认 600 秒（10 分钟）
+
+    默认配置 = 60 × 10min = 10 小时容错窗口，足以跨过任何 5 小时 reset。
+    """
+    last_error: Optional[Exception] = None
+    for attempt in range(1, rate_limit_max_attempts + 1):
+        try:
+            return asyncio.run(_run_agent_async(
+                actor, model, system_prompt, user_message,
+                corpus, persistence, ledger, submit_tool_name, submit_schema_hint,
+                max_turns, effort, cache_path, enable_web,
+            ))
+        except RateLimitError as e:
+            last_error = e
+            persistence.append_event(actor, "rate_limit_hit", {
+                "attempt": attempt,
+                "max_attempts": rate_limit_max_attempts,
+                "sleep_sec": rate_limit_sleep_sec,
+                "error": str(e)[:300],
+            })
+            if attempt >= rate_limit_max_attempts:
+                persistence.append_event(actor, "rate_limit_exhausted", {
+                    "total_attempts": attempt,
+                    "total_wait_sec": rate_limit_sleep_sec * (attempt - 1),
+                })
+                print(f"[truth-crucible] {actor}: 已尝试 {attempt} 次仍触发限额，放弃。"
+                      f"可日后用 `--resume <run_id>` 续跑。", flush=True)
+                raise
+            # 控制台可见提示
+            mins = rate_limit_sleep_sec // 60
+            secs = rate_limit_sleep_sec % 60
+            wait_str = f"{mins} 分 {secs} 秒" if secs else f"{mins} 分钟"
+            print(f"[truth-crucible] {actor}: 触发订阅限额（尝试 {attempt}/{rate_limit_max_attempts}），"
+                  f"等待 {wait_str} 后重试…", flush=True)
+            time.sleep(rate_limit_sleep_sec)
+            print(f"[truth-crucible] {actor}: 重试中…", flush=True)
+    # 不应到达
+    if last_error:
+        raise last_error
+    return None
 
 
 # ============================================================
