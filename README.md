@@ -313,6 +313,22 @@ python main.py --dry-run
 
 # Resume a crashed run (cached stages auto-skipped)
 python main.py --resume 20260430-120000-abc123
+
+# Run only the topic-neutralization diagnosis (writes runs/<id>/topic_diagnosis.md)
+python main.py --diagnose-topic
+```
+
+### Visualization (Phase 3)
+
+```bash
+# 1. Argument attack-graph (open in Gephi / yEd)
+python scripts/export_argument_graph.py <run_id>
+
+# 2. Web UI dashboard (read-only, browses past runs + live SSE)
+pip install fastapi 'uvicorn[standard]' sse-starlette
+cd webui/frontend && npm install && npm run build && cd ../..
+python -m webui.backend --serve-static    # single process: http://127.0.0.1:8000
+# Or dev mode: python -m webui.backend --reload + cd webui/frontend && npm run dev
 ```
 
 ### Cost reference
@@ -465,13 +481,13 @@ Enable in `config/topic.yaml` via `researcher_count_per_side` /
 `protocol.enable_position_swap`. Unset defaults to Phase 1 behavior.
 </details>
 
-<details>
-<summary><b>Phase 3 (research) — Cross-model + Web UI</b></summary>
+<details open>
+<summary><b>Phase 3 — Topic neutralizer + argument graph + Web UI (implemented)</b></summary>
 
-- Cross-model judge cross-check (Gemini / GPT-4) to break shared training biases
-- Topic-neutralization preprocessor (prevent the question's wording from presupposing the answer)
-- Web UI dashboard replacing the tmux-based monitor
-- Argument attack-graph visualization (GraphML export)
+- ✅ **Topic-neutralization preprocessor**: 6-dimension bias check; downstream prompts use the neutral version while the original is preserved in `events.jsonl`. Toggle with `protocol.topic_neutralization: off|diagnose|rewrite`; CLI `--diagnose-topic` runs only the diagnosis.
+- ✅ **Argument attack-graph**: `claim` + `conflict` nodes / `attacks` + `participates_in` edges. Export with `python scripts/export_argument_graph.py <run_id>` → `argument_graph.{graphml,json}`.
+- ✅ **Web UI dashboard** (FastAPI + React + Vite): run list + 6 tabs (events SSE / claims / conflicts / scores heatmap / react-flow graph / final report). Reuses `src/graph.py` so the schema cannot drift.
+- ⏭ Cross-model judge cross-check (Gemini / GPT-4) — skipped to avoid external API cost.
 </details>
 
 ---
@@ -483,7 +499,7 @@ truth-crucible/
 ├── README.md                    ← English (you are here)
 ├── README.zh-CN.md              ← 中文版
 ├── pyproject.toml               ← package metadata
-├── requirements.txt             ← 5 dependencies
+├── requirements.txt             ← 5 core + 3 Web UI dependencies
 ├── main.py                      ← CLI entrypoint
 │
 ├── config/
@@ -499,7 +515,8 @@ truth-crucible/
 │   ├── pro_lead.md              ← Pro side system prompt
 │   ├── con_lead.md              ← Con side system prompt
 │   ├── judge_conflict.md        ← Judge: extract conflict points
-│   └── judge_score.md           ← Judge: blind multi-dim scoring
+│   ├── judge_score.md           ← Judge: blind multi-dim scoring
+│   └── topic_neutralizer.md     ← Phase 3: 6-dimension bias detector
 │
 ├── src/
 │   ├── models.py                ← Pydantic: Claim/Evidence/Score/Verdict
@@ -509,11 +526,26 @@ truth-crucible/
 │   ├── verify.py                ← cite-or-lose grep verification
 │   ├── agents.py                ← Claude Agent SDK glue + MCP tools
 │   ├── orchestrator.py          ← state machine main loop
+│   ├── sycophancy.py            ← Phase 2: convergence detector + position swap
+│   ├── topic_neutralizer.py     ← Phase 3: topic-neutralization preprocessor
+│   ├── graph.py                 ← Phase 3: argument-graph builder (CLI + Web UI shared)
 │   └── report.py                ← Markdown report generation
 │
 ├── scripts/
 │   ├── export_full_transcript.py ← export full debate from SQLite
 │   └── export_argument_graph.py  ← export argument graph (GraphML + JSON)
+│
+├── webui/                          ← Phase 3: read-only dashboard
+│   ├── README.md                   ← API routes / start instructions
+│   ├── backend/                    ← FastAPI + SSE
+│   │   ├── app.py / __main__.py
+│   │   ├── security.py             ← run_id regex + file allowlist
+│   │   ├── routes/                 ← runs.py + stream.py (SSE)
+│   │   └── services/               ← run_index / run_reader / graph_service
+│   └── frontend/                   ← React + Vite + react-flow
+│       ├── package.json / vite.config.ts
+│       └── src/                    ← pages + components (events / claims /
+│                                       conflicts / scores / graph / report)
 │
 └── runs/                        ← one directory per run (gitignored)
     └── <timestamp>-<hash>/

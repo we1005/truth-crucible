@@ -312,6 +312,22 @@ python main.py --dry-run
 
 # 续跑某次崩溃的 run（cache 命中部分自动跳过）
 python main.py --resume 20260430-120000-abc123
+
+# 仅跑议题中性化诊断（不进入辩论），写 runs/<id>/topic_diagnosis.md
+python main.py --diagnose-topic
+```
+
+### 可视化（Phase 3）
+
+```bash
+# 1. 论据攻防图谱（用 Gephi / yEd 打开）
+python scripts/export_argument_graph.py <run_id>
+
+# 2. Web UI dashboard（只读浏览历史 run + 实时 SSE）
+pip install fastapi 'uvicorn[standard]' sse-starlette
+cd webui/frontend && npm install && npm run build && cd ../..
+python -m webui.backend --serve-static    # 一进程：http://127.0.0.1:8000
+# 或 dev 模式：python -m webui.backend --reload + cd webui/frontend && npm run dev
 ```
 
 ### 一次实跑成本参考
@@ -464,13 +480,13 @@ python main.py --topic config/my_topic.yaml
 `protocol.enable_position_swap`。未设置走 Phase 1 行为（向后兼容）。
 </details>
 
-<details>
-<summary><b>Phase 3（研究版）— 跨模型与 Web UI</b></summary>
+<details open>
+<summary><b>Phase 3 — 议题中性化 + 图谱 + Web UI（已实现）</b></summary>
 
-- 跨模型 cross-check（Gemini / GPT-4 judge）打破共享偏见
-- 议题中性化预处理 agent（防止议题措辞预设答案）
-- Web UI dashboard 替代 tmux
-- 论据攻防关系图谱可视化（GraphML）
+- ✅ **议题中性化预处理 agent**（6 维偏向检测 → 诊断报告 / 可选改写；下游 prompt 用中性版，原议题在 events.jsonl 留底）。开关：`protocol.topic_neutralization: off|diagnose|rewrite`，CLI `--diagnose-topic` 单独跑诊断
+- ✅ **论据攻防关系图谱**（claim + conflict 节点 / attacks + participates_in 边）。导出：`python scripts/export_argument_graph.py <run_id>` → `argument_graph.{graphml,json}`
+- ✅ **Web UI dashboard**（FastAPI + React + Vite）：runs 列表 + 6 tab（events SSE / claims / conflicts / scores 热图 / react-flow 图谱 / final_report）。复用 `src/graph.py`，schema 不漂移
+- ⏭ 跨模型 cross-check（Gemini / GPT-4 judge）打破共享偏见 — 因外部 API 费用暂跳过
 </details>
 
 ---
@@ -481,7 +497,7 @@ python main.py --topic config/my_topic.yaml
 truth-crucible/
 ├── README.md                    ← 你正在看
 ├── pyproject.toml               ← 包元信息
-├── requirements.txt             ← 5 个依赖
+├── requirements.txt             ← 核心 5 + Web UI 3 个依赖
 ├── main.py                      ← CLI 入口
 │
 ├── config/
@@ -497,7 +513,8 @@ truth-crucible/
 │   ├── pro_lead.md              ← 正方系统提示
 │   ├── con_lead.md              ← 反方系统提示
 │   ├── judge_conflict.md        ← 裁判：抽冲突点
-│   └── judge_score.md           ← 裁判：盲审打分
+│   ├── judge_score.md           ← 裁判：盲审打分
+│   └── topic_neutralizer.md     ← Phase 3：议题措辞 6 维偏向检测
 │
 ├── src/
 │   ├── models.py                ← Pydantic：Claim/Evidence/Score/Verdict
@@ -507,11 +524,26 @@ truth-crucible/
 │   ├── verify.py                ← cite-or-lose grep 校验
 │   ├── agents.py                ← Claude Agent SDK 集成 + MCP tools
 │   ├── orchestrator.py          ← 状态机主循环
+│   ├── sycophancy.py            ← Phase 2：谄媚检测 + 位置交换
+│   ├── topic_neutralizer.py     ← Phase 3：议题中性化预处理
+│   ├── graph.py                 ← Phase 3：论据攻防图谱构造（CLI + Web UI 共享）
 │   └── report.py                ← Markdown 报告生成
 │
 ├── scripts/
 │   ├── export_full_transcript.py ← 从 SQLite 导出完整辩论纪要
 │   └── export_argument_graph.py  ← 导出论据攻防图谱（GraphML + JSON）
+│
+├── webui/                          ← Phase 3：只读 dashboard
+│   ├── README.md                   ← API 路由 / 启动说明
+│   ├── backend/                    ← FastAPI + SSE
+│   │   ├── app.py / __main__.py
+│   │   ├── security.py             ← run_id 正则 + 文件白名单
+│   │   ├── routes/                 ← runs.py + stream.py (SSE)
+│   │   └── services/               ← run_index / run_reader / graph_service
+│   └── frontend/                   ← React + Vite + react-flow
+│       ├── package.json / vite.config.ts
+│       └── src/                    ← pages + components (events / claims /
+│                                       conflicts / scores / graph / report)
 │
 └── runs/                        ← 每次 run 一个目录（gitignore）
     └── <timestamp>-<hash>/
